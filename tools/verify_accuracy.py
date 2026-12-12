@@ -33,7 +33,7 @@ Usage:
                                     [--metric strict|loose] [--min-accuracy N]
 
   For the complex-table benchmark (report only, no gate):
-    python tools/verify_accuracy.py --gt-dir verify/复杂表格80 --metric loose --algorithms self
+    python tools/verify_accuracy.py --gt-dir verify/public/复杂表格80 --metric loose --algorithms self
 
   --min-accuracy defaults to 100 for strict and 0 (report only) for loose.
 """
@@ -165,7 +165,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", default=str(ROOT / "build" / "Snap2Excel-PP-cli.exe"))
     parser.add_argument("--models", default=str(ROOT / "models"))
-    parser.add_argument("--gt-dir", default=str(ROOT / "verify" / "shangmi"))
+    parser.add_argument("--gt-dir", default=str(ROOT / "verify" / "private" / "shangmi"))
     parser.add_argument("--algorithms", default="self,mineru")
     parser.add_argument("--out-dir", default=str(ROOT / "out" / "accuracy"))
     parser.add_argument("--metric", choices=["strict", "loose"], default="strict")

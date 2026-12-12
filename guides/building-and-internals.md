@@ -86,10 +86,10 @@ rem 2. 在仓库根目录运行：
 python tools\verify_golden.py
 ```
 
-脚本会对 `verify\` 下的每张图片 / PDF 运行 CLI（固定 `--algorithm self`），把实际结果写到 `out\verify_actual\`，再与 `verify\<图片名>.xlsx` 逐单元格比对；MinerU v4.4.1 与 VLM 算法单独验收。
+脚本会扫描 `verify\public\`（已提交的公开语料）与 `verify\private\`（本地语料）下的每张图片 / PDF 运行 CLI（固定 `--algorithm self`），把实际结果写到 `out\verify_actual\`，再与图片同目录的 `<图片名>.xlsx` 逐单元格比对；MinerU v4.4.1 与 VLM 算法单独验收。
 
 ```text
-skip (not strict): verify/bank_statement_complex_terminal_scan_2p.pdf — 扫描件无文本层且红章压字…
+skip (not strict): verify/private/bank_statement_complex_terminal_scan_2p.pdf — 扫描件无文本层且红章压字…
 == bank_statement_complex_online_6m_encrypted.pdf
 52 rows x 7 cols, 0 mismatched cell(s)
 == bank_statement_simple_online_1p.pdf
@@ -109,9 +109,9 @@ skip (not strict): verify/bank_statement_complex_terminal_scan_2p.pdf — 扫描
 8/8 image(s) match, 0 failed
 ```
 
-`verify\` 当前包含 6 张 PNG 与 3 个 PDF；其中 `bank_statement_complex_terminal_scan_2p.pdf`（无文本层、红章压字的扫描件）在 `SKIP_STRICT` 中列为人工样例，不计入 8/8。需要额外参数的样例登记在 `IMAGE_ARGS`（加密 PDF 使用 `--pdf-password`，带水印考评表使用 `--enhance-watermark`）。单张图片也可用 `run_golden.bat <图片> <参考.xlsx>` 快速比对。
+`verify\` 当前包含 6 张 PNG（公开）与 3 个 PDF（本地 `verify\private\`）；其中 `bank_statement_complex_terminal_scan_2p.pdf`（无文本层、红章压字的扫描件）在 `SKIP_STRICT` 中列为人工样例，不计入 8/8。需要额外参数的样例登记在 `IMAGE_ARGS`（加密 PDF 使用 `--pdf-password`，带水印考评表使用 `--enhance-watermark`）。单张图片也可用 `run_golden.bat <图片> <参考.xlsx>` 快速比对。
 
-> `verify\` 下的图片与参考 `.xlsx` 属于本地测试语料（已在 `.gitignore` 中忽略）。详细验收约束见 [AGENTS.md](../AGENTS.md)。
+> `verify\public\` 为已提交的公开语料，`verify\private\` 下的图片与参考 `.xlsx` 属于本地测试语料（已在 `.gitignore` 中忽略）。详细验收约束见 [AGENTS.md](../AGENTS.md)。
 
 ## 4. 项目结构
 
@@ -154,7 +154,7 @@ Snap2Excel-PP/
 │   ├── fetch_models.py      # 下载、校验并解包 Paddle 模型至 ./models
 │   ├── fetch_llama.py       # 下载 llama.cpp 运行时 / 头文件 / 导入库与 MinerU VLM GGUF
 │   ├── fetch_pdfium.py      # 下载解包 PDFium 至 third_party/pdfium
-│   ├── verify_golden.py     # 批量运行 verify/ 语料（含 PDF）并逐单元格比对
+│   ├── verify_golden.py     # 批量运行 verify/{public,private}/ 语料（含 PDF）并逐单元格比对
 │   ├── verify_release_bundle.py # 发布前校验核心二进制完整性与延迟加载导入表
 │   ├── compare_xlsx.py      # 逐单元格比对两个 XLSX
 │   ├── py_dump.py           # 导出 Python 参考实现的中间结果用于排查对齐
@@ -171,7 +171,9 @@ Snap2Excel-PP/
 ├── uninstall.bat            # 发布包附带卸载脚本
 ├── wrangler.toml            # Cloudflare Pages 配置
 ├── AGENTS.md                # 自动化测试与基线约束
-├── verify/                  # 本地 Golden 语料（图片 / PDF + 参考 xlsx，git 忽略）
+├── verify/
+│   ├── public/              # 公开 Golden 语料（截图 + 复杂表格基准，已提交）
+│   └── private/             # 本地 Golden 语料（真实/敏感数据，git 忽略）
 ├── out/                     # 构建日志、临时结果与 verify_actual（git 忽略）
 ├── build/                   # 可执行文件与运行时 DLL（git 忽略）
 └── models/                  # 已解包的模型目录（由 fetch_models.py / fetch_llama.py 生成）

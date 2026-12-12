@@ -4,8 +4,9 @@ build_cmake/
 out/
 __pycache__/
 
-# Scratch screenshots dropped in for manual verification
-verify/
+# Local-only verification corpus. The public corpus lives in verify/public/ and is
+# committed to the repo; anything under verify/private/ stays on your machine.
+verify/private/
 
 # Fetched models (tools/fetch_models.py)
 models/

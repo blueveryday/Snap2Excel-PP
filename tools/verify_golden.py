@@ -1,9 +1,12 @@
-"""Golden verification: recognize every image in verify/ and compare against its reference.
+"""Golden verification: recognize every image under verify/ and compare against its reference.
+
+Both verify/public/ (committed) and verify/private/ (local-only) are scanned, so the gate
+covers the whole corpus on a developer machine while CI only sees the public subset.
 
 Usage:
     python tools/verify_golden.py [--cli <path>] [--models <dir>]
 
-Reference: verify/<image stem>.xlsx
+Reference: verify/{public,private}/<image stem>.xlsx
 Actual:    out/verify_actual/<image stem>.xlsx
 Exit code 0 only when every image matches its reference cell by cell.
 """
@@ -30,8 +33,8 @@ IMAGE_ARGS = {
 # bank_statement_complex_terminal_scan_2p.pdf is a pure scanned/printed image PDF (no text
 # layer). A red business seal is stamped opaquely over several transaction cells, so the
 # underlying strokes are physically lost: no DPI / enhancement / OCR post-processing can
-# recover the reference characters (verified 200 & 400 DPI). It is kept in verify/ as a
-# manual sample but cannot be used as an exact golden.
+# recover the reference characters (verified 200 & 400 DPI). It is kept in verify/private/
+# as a manual sample but cannot be used as an exact golden.
 SKIP_STRICT = {
     "bank_statement_complex_terminal_scan_2p": "扫描件无文本层且红章压字，OCR 无法逐格对齐（已知限制）",
 }
@@ -43,19 +46,28 @@ def main():
     parser.add_argument("--models", default=str(ROOT / "models"))
     args = parser.parse_args()
 
-    verify_dir = ROOT / "verify"
-    candidates = sorted(p for p in verify_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS)
+    verify_root = ROOT / "verify"
+    # Public corpus (committed) and private corpus (local-only) are both scanned; the
+    # golden gate must cover every sample present on this machine.
+    candidates = []
+    for sub in ("public", "private"):
+        sub_dir = verify_root / sub
+        if sub_dir.is_dir():
+            candidates += sorted(p for p in sub_dir.iterdir()
+                                 if p.suffix.lower() in IMAGE_EXTS)
     for p in candidates:
         if p.stem in SKIP_STRICT:
-            print(f"skip (not strict): verify/{p.name} — {SKIP_STRICT[p.stem]}", flush=True)
+            rel = p.relative_to(ROOT).as_posix()
+            print(f"skip (not strict): {rel} — {SKIP_STRICT[p.stem]}", flush=True)
     images = [p for p in candidates if p.stem not in SKIP_STRICT]
     if not images:
-        print(f"no images found in {verify_dir}", flush=True)
+        print(f"no images found in {verify_root}", flush=True)
         return 1
 
     missing = [p for p in images if not p.with_suffix(".xlsx").exists()]
     for p in missing:
-        print(f"missing reference: verify/{p.stem}.xlsx", flush=True)
+        rel = p.with_suffix(".xlsx").relative_to(ROOT).as_posix()
+        print(f"missing reference: {rel}", flush=True)
     if missing:
         return 1
 
