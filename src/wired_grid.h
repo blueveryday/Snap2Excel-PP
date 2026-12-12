@@ -225,10 +225,13 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
         else if (diff <= -kStepThresh) nDst[x] = 255;
       }
     }
+    cv::Mat kClose = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1));
     cv::Mat kH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(stepLen, 1));
-    cv::Mat pOpen, nOpen;
-    cv::morphologyEx(hPos, pOpen, cv::MORPH_OPEN, kH);
-    cv::morphologyEx(hNeg, nOpen, cv::MORPH_OPEN, kH);
+    cv::Mat pClosed, nClosed, pOpen, nOpen;
+    cv::morphologyEx(hPos, pClosed, cv::MORPH_CLOSE, kClose);
+    cv::morphologyEx(hNeg, nClosed, cv::MORPH_CLOSE, kClose);
+    cv::morphologyEx(pClosed, pOpen, cv::MORPH_OPEN, kH);
+    cv::morphologyEx(nClosed, nOpen, cv::MORPH_OPEN, kH);
     cv::bitwise_or(*hm, pOpen, *hm);
     cv::bitwise_or(*hm, nOpen, *hm);
   };
