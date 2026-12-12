@@ -136,7 +136,7 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
 
   struct CheckboxCand {
     int x = 0, y = 0, bw = 0, bh = 0;
-    bool solid = false;  // true = ■, false = □
+    int kind = 0;  // 0 = □, 1 = ■, 2 = ☑
   };
   std::vector<CheckboxCand> cands;
   for (int i = 1; i < nComp; ++i) {
@@ -191,7 +191,7 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
       const double c3 = meanPatch(0, bh - q, q, bh);
       const double c4 = meanPatch(bw - q, bh - q, bw, bh);
       if (core >= 0.90 && std::min({c1, c2, c3, c4}) >= 0.75) {
-        cands.push_back({x, y, bw, bh, true});
+        cands.push_back({x, y, bw, bh, 1});
       }
     } else if (fill >= 0.15 && fill <= 0.62) {
       const int t = std::max(2, std::min(bw, bh) / 4);
@@ -203,7 +203,21 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
       const double lft = std::max(meanPatch(0, 0, 1, bh), meanPatch(1, 0, 2, bh));
       const double rgt = std::max(meanPatch(bw - 1, 0, bw, bh), meanPatch(bw - 2, 0, bw - 1, bh));
       if (std::min({top, bot, lft, rgt}) >= 0.75) {
-        cands.push_back({x, y, bw, bh, false});
+        // Distinguish hollow □ from checked ☑ whose interior tick is disconnected from the frame.
+        int darkIn = 0;
+        const int totIn = (bw - 2 * t) * (bh - 2 * t);
+        for (int ry = t; ry < bh - t; ++ry) {
+          const uchar* dp = dark.ptr<uchar>(y + ry) + x;
+          for (int rx = t; rx < bw - t; ++rx) {
+            if (dp[rx]) ++darkIn;
+          }
+        }
+        const double innerDark = totIn > 0 ? (double)darkIn / (double)totIn : 0.0;
+        if (innerDark <= 0.05) {
+          cands.push_back({x, y, bw, bh, 0});
+        } else if (innerDark >= 0.08 && innerDark <= 0.72) {
+          cands.push_back({x, y, bw, bh, 2});
+        }
       }
     }
   }
@@ -289,7 +303,10 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
       if (!outsideLeft && !insideLeftEdge) continue;
 
       // Ensure no vertical grid line separates the checkbox from the text box.
-      if (crossesVLineBetween(cRight, bx0, std::min(by0, c.y), std::max(by1, c.y + c.bh)))
+      // When insideLeftEdge, bx0 may have unclipped across the cell's own left border,
+      // so check between cRight and the text to its right rather than back to bx0.
+      const int vCheckX1 = outsideLeft ? bx0 : std::min(bx1, cRight + std::max(16, c.bw));
+      if (crossesVLineBetween(cRight, vCheckX1, std::min(by0, c.y), std::max(by1, c.y + c.bh)))
         continue;
 
       // Ensure no OTHER OCR box covers this checkbox candidate.
@@ -314,8 +331,8 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
       }
       if (coveredByOther) continue;
 
-      // For hollow □, also require clean whitespace to its left (not part of a word).
-      if (!c.solid) {
+      // For hollow □ / checked ☑, also require clean whitespace to its left (not part of a word).
+      if (c.kind != 1) {
         const int lx0 = std::max(0, c.x - std::max(8, c.bw));
         const int lx1 = std::max(0, c.x - 2);
         int leftPx = 0;
@@ -337,7 +354,10 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
 
     if (bestIdx >= 0) {
       const auto& c = cands[(size_t)bestIdx];
-      ob.text = std::string(c.solid ? "\xE2\x96\xA0 " : "\xE2\x96\xA1 ") + ob.text;
+      const char* glyph = (c.kind == 1) ? "\xE2\x96\xA0 "
+                        : (c.kind == 2) ? "\xE2\x98\x91 "
+                                        : "\xE2\x96\xA1 ";
+      ob.text = std::string(glyph) + ob.text;
       if (c.x < ob.rect.x1) {
         ob.rect.x1 = (double)c.x;
         if (ob.poly.size() == 4) {
@@ -2263,7 +2283,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   // rules are visible is judged by the rules themselves. It is a few ms of CV and
   // reuses the OCR boxes, so the strict checks inside (strictly rectangular merges,
   // rows or columns recovered, >=95% of the text kept) are what decide.
-  if (!result.grid.empty() && !result.grid[0].empty() && ocrRows >= 6) {
+  if (!result.grid.empty() && !result.grid[0].empty() && ocrRows >= 5) {
     const int outerChars = wired_detail::textCharCount(result.grid);
     bool improved = false;
     TableResult rebuilt;
@@ -2281,30 +2301,40 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     // Model-first quality gate: in RawModel mode skip CV grid replacement completely;
     // otherwise only let OpenCV wired_grid replace the neural (SLANet+RT-DETR) result
     // when the neural output shows concrete structural degradation (collapsed rows/cols,
-    // crushed columns, severe over-segmentation, or significant dropped OCR boxes).
+    // crushed columns, ghost blank rows, severe over-segmentation, or dropped OCR boxes).
     // Healthy neural grids are preserved instead of being shattered by aggressive CV lines.
     bool allowCvGridOverride = false;
+    int gateNonEmptyCells = 0;
+    int gateNonEmptyRows = 0;
     if (dirs.enhance.mode != PreprocessMode::RawModel) {
       int nonEmptyOcr = 0;
       for (const auto& b : ocrBoxes) {
         if (!b.text.empty()) ++nonEmptyOcr;
       }
-      int outerNonEmptyCells = 0;
+      bool outerHasBlankRow = false;
       for (const auto& row : result.grid) {
+        bool rowHasText = false;
         for (const auto& cellText : row) {
-          if (!cellText.empty()) ++outerNonEmptyCells;
+          if (!cellText.empty()) {
+            ++gateNonEmptyCells;
+            rowHasText = true;
+          }
         }
+        if (rowHasText) ++gateNonEmptyRows;
+        else outerHasBlankRow = true;
       }
       const double ocrCoverage =
           nonEmptyOcr > 0 ? (double)matchedOcr / (double)nonEmptyOcr : 1.0;
       const bool rowsCollapsed = outerRows < (int)(ocrRows * 0.85);
       const bool colsCollapsed = outerCols <= 1 && ocrRows >= 6;
       const bool colsCrushedNeural =
-          nonEmptyOcr >= 12 && outerNonEmptyCells > 0 &&
-          nonEmptyOcr > (int)(outerNonEmptyCells * 1.25);
+          nonEmptyOcr >= 10 && gateNonEmptyCells > 0 &&
+          (nonEmptyOcr > (int)(gateNonEmptyCells * 1.25) ||
+           nonEmptyOcr >= gateNonEmptyCells + 3);
       const bool lowOcrCoverage = nonEmptyOcr >= 8 && ocrCoverage < 0.88;
       allowCvGridOverride =
-          rowsCollapsed || colsCollapsed || colsCrushedNeural || allowRowReduction || lowOcrCoverage;
+          rowsCollapsed || colsCollapsed || colsCrushedNeural || allowRowReduction ||
+          lowOcrCoverage || outerHasBlankRow;
       if (!allowCvGridOverride) {
         TR_LOG_INFO("pipeline",
                     "model_first: keep neural grid (rows=%d/%d cols=%d ocr_cov=%.2f), skip CV override",
@@ -2329,7 +2359,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, outerChars, &rebuilt,
                                            effColorRules, {}, effGridSens,
-                                           allowRowReduction, outerDenseRows, lazyRecBatch)) {
+                                           allowRowReduction, outerDenseRows, lazyRecBatch,
+                                           gateNonEmptyCells, gateNonEmptyRows)) {
       result = std::move(rebuilt);
       improved = true;
     } else if (result.tableCls == "wired_table" &&
@@ -2630,6 +2661,162 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       }
     }
   }
+  // Post-processing cleanup for spreadsheet UI screenshots and web-table sort icons.
+  if (result.grid.size() >= 3 && result.grid[0].size() >= 3) {
+    auto trimStr = [](const std::string& s) {
+      size_t a = 0, b = s.size();
+      while (a < b && (unsigned char)s[a] <= ' ') ++a;
+      while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+      return s.substr(a, b - a);
+    };
+    auto excelColIndex = [](const std::string& s) -> int {
+      if (s.empty() || s.size() > 3) return -1;
+      int val = 0;
+      for (char ch : s) {
+        if (ch < 'A' || ch > 'Z') return -1;
+        val = val * 26 + (ch - 'A' + 1);
+      }
+      return val;
+    };
+    auto posIntVal = [](const std::string& s) -> int {
+      if (s.empty() || s.size() > 6) return -1;
+      int val = 0;
+      for (char ch : s) {
+        if (ch < '0' || ch > '9') return -1;
+        val = val * 10 + (ch - '0');
+      }
+      return val > 0 ? val : -1;
+    };
+    auto rebuildHtmlFromGrid = [](TableResult& tr) {
+      const int R = (int)tr.grid.size();
+      const int C = R > 0 ? (int)tr.grid[0].size() : 0;
+      tr.html = "<html><body><table>";
+      for (int r = 0; r < R; ++r) {
+        tr.html += "<tr>";
+        for (int c = 0; c < C; ++c) {
+          const CellSpan& sp = (r < (int)tr.spans.size() && c < (int)tr.spans[(size_t)r].size())
+                                   ? tr.spans[(size_t)r][(size_t)c]
+                                   : CellSpan{};
+          if (sp.anchorRow >= 0) continue;
+          std::string attrs;
+          if (sp.colspan > 1) attrs += " colspan=\"" + std::to_string(sp.colspan) + "\"";
+          if (sp.rowspan > 1) attrs += " rowspan=\"" + std::to_string(sp.rowspan) + "\"";
+          tr.html += "<td" + attrs + ">" + wired_detail::escapeHtml(tr.grid[(size_t)r][(size_t)c]) + "</td>";
+        }
+        tr.html += "</tr>";
+      }
+      tr.html += "</table></body></html>";
+    };
+
+    // 1) Strip spreadsheet coordinate chrome: top row ["", "A", "B", "C"...] AND
+    //    left col ["", "1", "2", "3"...]. Requiring BOTH simultaneously guarantees zero
+    //    false positives on real data tables.
+    const int R = (int)result.grid.size();
+    const int C = (int)result.grid[0].size();
+    const std::string corner = trimStr(result.grid[0][0]);
+    const bool cornerOk = corner.empty() || corner == "\xE2\x97\xA2" || corner == "\xE2\x96\xB2";
+    bool topIsExcelCols = cornerOk;
+    int colStart = -1, colMatched = 0;
+    if (topIsExcelCols) {
+      for (int c = 1; c < C; ++c) {
+        const int idx = excelColIndex(trimStr(result.grid[0][(size_t)c]));
+        if (idx < 0) {
+          topIsExcelCols = false;
+          break;
+        }
+        if (colStart < 0) colStart = idx - c;
+        else if (idx != colStart + c) {
+          topIsExcelCols = false;
+          break;
+        }
+        ++colMatched;
+      }
+    }
+    bool leftIsExcelRows = topIsExcelCols && colMatched >= 2;
+    int rowStart = -1, rowMatched = 0;
+    if (leftIsExcelRows) {
+      for (int r = 1; r < R; ++r) {
+        const std::string t = trimStr(result.grid[(size_t)r][0]);
+        if (t.empty()) continue;
+        const int num = posIntVal(t);
+        if (num < 0) {
+          leftIsExcelRows = false;
+          break;
+        }
+        if (rowStart < 0) rowStart = num - r;
+        else if (num != rowStart + r) {
+          leftIsExcelRows = false;
+          break;
+        }
+        ++rowMatched;
+      }
+    }
+    if (topIsExcelCols && leftIsExcelRows && rowMatched >= 2 && rowMatched >= R - 2) {
+      std::vector<std::vector<std::string>> ng((size_t)(R - 1),
+                                               std::vector<std::string>((size_t)(C - 1)));
+      std::vector<std::vector<CellSpan>> ns((size_t)(R - 1),
+                                            std::vector<CellSpan>((size_t)(C - 1)));
+      for (int r = 1; r < R; ++r) {
+        for (int c = 1; c < C; ++c) {
+          ng[(size_t)(r - 1)][(size_t)(c - 1)] = std::move(result.grid[(size_t)r][(size_t)c]);
+          if (r < (int)result.spans.size() && c < (int)result.spans[(size_t)r].size()) {
+            CellSpan sp = result.spans[(size_t)r][(size_t)c];
+            if (sp.anchorRow > 0) sp.anchorRow -= 1;
+            else if (sp.anchorRow == 0) sp.anchorRow = -1;
+            if (sp.anchorCol > 0) sp.anchorCol -= 1;
+            else if (sp.anchorCol == 0) sp.anchorCol = -1;
+            ns[(size_t)(r - 1)][(size_t)(c - 1)] = sp;
+          }
+        }
+      }
+      result.grid = std::move(ng);
+      result.spans = std::move(ns);
+      if ((int)result.rowPx.size() == R) result.rowPx.erase(result.rowPx.begin());
+      if ((int)result.colPx.size() == C) result.colPx.erase(result.colPx.begin());
+      rebuildHtmlFromGrid(result);
+    }
+
+    // 2) Strip repeated UI sort/filter arrows from header row (Row 0) when >= 2 cells
+    //    in the header end with explicit sort/filter arrow glyphs.
+    if (!result.grid.empty() && result.grid[0].size() >= 3) {
+      static const char* const kSortSuffixes[] = {
+          "\xE2\x86\x91\xE2\x86\x93",  // ↑↓
+          "\xE2\x96\xB2\xE2\x96\xBC",  // ▲▼
+          "\xE2\x96\xBC",              // ▼
+          "\xE2\x96\xBE",              // ▾
+          "\xE2\x86\x95",              // ↕
+          "\xE2\x87\x85",              // ⇅
+      };
+      auto stripSortSuffix = [&](const std::string& raw, std::string* cleaned) -> bool {
+        std::string s = trimStr(raw);
+        for (const char* suf : kSortSuffixes) {
+          const size_t slen = std::strlen(suf);
+          if (s.size() > slen && s.compare(s.size() - slen, slen, suf) == 0) {
+            std::string head = trimStr(s.substr(0, s.size() - slen));
+            if (!head.empty()) {
+              *cleaned = std::move(head);
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      int arrowHits = 0;
+      std::vector<std::string> cleanedRow = result.grid[0];
+      for (size_t c = 0; c < result.grid[0].size(); ++c) {
+        std::string cl;
+        if (stripSortSuffix(result.grid[0][c], &cl)) {
+          cleanedRow[c] = std::move(cl);
+          ++arrowHits;
+        }
+      }
+      if (arrowHits >= 2) {
+        result.grid[0] = std::move(cleanedRow);
+        rebuildHtmlFromGrid(result);
+      }
+    }
+  }
+
   if (!reuseModels) {
     ocr.reset();
     cls.reset();

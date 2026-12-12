@@ -202,7 +202,9 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
 
   const int hLen = std::clamp(w / 40, 15, 45);
-  const int vLen = std::clamp(h / 40, 15, 45);
+  // Keep vertical opening kernel taller than a single character stroke when the image is
+  // tall enough, so vertically aligned CJK strokes never fabricate spurious column rules.
+  const int vLen = (h >= 240) ? std::clamp(h / 22, 24, 48) : std::clamp(h / 40, 15, 45);
 
   // Preserve sharp horizontal luminance step boundaries (e.g. dark/colored header bands
   // meeting white rows) that adaptiveThreshold turns into >= 7-px blobs and the thick
@@ -1106,7 +1108,8 @@ inline bool reconstructWiredTableFromGridLines(
     GridSensitivity sensitivity = GridSensitivity::Auto, bool allowRowReduction = false,
     int outerDenseRows = 0,
     const std::function<std::vector<std::string>(const std::vector<cv::Mat>&)>& recBatch =
-        nullptr) {
+        nullptr,
+    int outerNonEmptyCells = 0, int outerNonEmptyRows = 0) {
   if (bgr.empty() || bgr.type() != CV_8UC3) return false;
 
   cv::Mat gray;
@@ -1127,12 +1130,15 @@ inline bool reconstructWiredTableFromGridLines(
     const int gainedRows = R - outerRows;
     const int gainedCols = C - outerCols;
     // The structure model can merge rows (the dense-sheet case this path was built for),
-    // lose columns (a tall page shrunk to SLANet's 488-px budget), or OVER-segment a
-    // multi-line cell into one row per visual line. The first two are recoveries that add
-    // rows/cols; the third is a net row REDUCTION, allowed only when the caller flags the
-    // grid as over-segmented.
+    // lose columns (a tall page shrunk to SLANet's 488-px budget), OVER-segment a
+    // multi-line cell into one row per visual line, or keep nominal R/C while crushing
+    // multiple real cells into one cell alongside ghost blank rows/columns (structuralRepair).
     const bool rowReduction = allowRowReduction && gainedRows <= -2;
-    if (gainedRows < 2 && gainedCols < 2 && !rowReduction) return false;
+    const bool structuralRepair =
+        (gainedRows < 2 && gainedCols < 2 && !rowReduction) &&
+        outerNonEmptyCells > 0 && R >= 2 && C >= 2 &&
+        gainedRows >= -2 && gainedRows <= 1 && gainedCols >= -1 && gainedCols <= 1;
+    if (gainedRows < 2 && gainedCols < 2 && !rowReduction && !structuralRepair) return false;
     if (gainedRows >= 2) {
       // Row-recovery keeps the original sanity bound; it compares against OCR text rows.
       if (R < (int)(ocrRows * 0.85) || R > (int)(ocrRows * 1.5 + 4)) return false;
@@ -1142,7 +1148,7 @@ inline bool reconstructWiredTableFromGridLines(
       if (gainedCols < 0) return false;
       if (outerDenseRows > 0 && R < outerDenseRows) return false;
       if (R < 2) return false;
-    } else if (R < outerRows - 1) {
+    } else if (!structuralRepair && R < outerRows - 1) {
       // Column-recovery may merge one header split, but must not lose the body.
       return false;
     }
@@ -1157,10 +1163,38 @@ inline bool reconstructWiredTableFromGridLines(
     if (res.grid.empty()) return false;
 
     const int newChars = wired_detail::textCharCount(res.grid);
-    if (matched < outerMatchedOcrCount * 0.95) return false;
-    // A row merge may reorder/reflow text; allow it to keep slightly more conservative
-    // text preservation than a pure row/column addition.
-    if (newChars < outerChars * (rowReduction ? 0.98 : 0.95)) return false;
+    int newNonEmptyCells = 0;
+    int newNonEmptyRows = 0;
+    for (const auto& row : res.grid) {
+      bool rowHasText = false;
+      for (const auto& cellText : row) {
+        if (!cellText.empty()) {
+          ++newNonEmptyCells;
+          rowHasText = true;
+        }
+      }
+      if (rowHasText) ++newNonEmptyRows;
+    }
+    if (structuralRepair) {
+      const bool uncrushedCells =
+          newNonEmptyCells >= outerNonEmptyCells + std::max(3, outerNonEmptyCells / 12);
+      const bool recoveredPopulatedRow =
+          outerNonEmptyRows > 0 && outerNonEmptyRows < outerRows &&
+          newNonEmptyRows >= outerNonEmptyRows + 1 &&
+          newNonEmptyCells >= outerNonEmptyCells + 2;
+      if (matched < outerMatchedOcrCount || newChars < outerChars) return false;
+      if (!uncrushedCells && !recoveredPopulatedRow) return false;
+    } else {
+      if (matched < outerMatchedOcrCount * 0.95) return false;
+      // A row merge may reorder/reflow text; allow it to keep slightly more conservative
+      // text preservation than a pure row/column addition.
+      if (newChars < outerChars * (rowReduction ? 0.98 : 0.95)) return false;
+      // Never accept a CV grid that crushes populated neural cells together.
+      if (!rowReduction && outerNonEmptyCells > 0 &&
+          newNonEmptyCells < (int)(outerNonEmptyCells * 0.85)) {
+        return false;
+      }
+    }
 
     *out = std::move(res);
     return true;
