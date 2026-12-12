@@ -1056,7 +1056,10 @@ inline bool reconstructWiredTableFromGridLines(
 inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
                                             const std::vector<OcrBox>& ocrBoxes,
                                             int outerRows, int outerMatchedOcrCount,
-                                            int outerChars, TableResult* out) {
+                                            int outerChars, TableResult* out,
+                                            int outerCols = 0, int outerNonEmptyCells = 0,
+                                            bool allowSingleRowDrop = false,
+                                            bool colsCrushedMode = false) {
   if (bgr.empty() || ocrBoxes.size() < 6) return false;
 
   // Filter valid non-empty boxes.
@@ -1141,10 +1144,14 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
   }
   if (start >= 0 && W - start >= 4) colBands.push_back({start, W - 1});
 
-  // Merge bands separated by tiny gaps (< 4 px) that belong to the same column.
+  // Merge bands separated by tiny gaps that belong to the same column.
+  // In column-crushed recovery mode, require a wider inter-column gutter so normal
+  // in-cell word spaces (e.g., timestamps or phrases) are never split into fake columns.
+  const int minBandGap =
+      colsCrushedMode ? std::max(8, (int)std::lround(medH * 0.65)) : 4;
   std::vector<std::pair<int, int>> mergedBands;
   for (const auto& b : colBands) {
-    if (!mergedBands.empty() && b.first - mergedBands.back().second < 4)
+    if (!mergedBands.empty() && b.first - mergedBands.back().second < minBandGap)
       mergedBands.back().second = b.second;
     else
       mergedBands.push_back(b);
@@ -1161,8 +1168,14 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
 
   // Must meaningfully improve on the existing structure result.
   const bool recoversRows = (R >= outerRows + 2);
+  const bool recoversSingleDroppedRow =
+      allowSingleRowDrop && (R >= outerRows + 1) &&
+      ((int)valid.size() >= outerMatchedOcrCount + 4);
   const bool recoversText = ((int)valid.size() >= (int)(outerMatchedOcrCount * 1.20) + 2);
-  if (!recoversRows && !recoversText) return false;
+  const bool recoversCrushedCols =
+      colsCrushedMode && outerCols > 0 && C > outerCols && R <= outerRows + 2;
+  if (!recoversRows && !recoversSingleDroppedRow && !recoversText && !recoversCrushedCols)
+    return false;
 
   TableResult res;
   res.tableCls = "wireless_table";
@@ -1212,6 +1225,19 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
 
   const int newChars = wired_detail::textCharCount(res.grid);
   if (newChars < (int)(outerChars * 0.98)) return false;
+  int newNonEmpty = 0;
+  for (const auto& row : res.grid) {
+    for (const auto& cell : row) {
+      if (!cell.empty()) ++newNonEmpty;
+    }
+  }
+  if (!recoversRows && !recoversText) {
+    const bool okSingleDrop = recoversSingleDroppedRow && (newChars >= outerChars + 4) &&
+                              (outerNonEmptyCells <= 0 || newNonEmpty >= outerNonEmptyCells + 3);
+    const bool okCrushedCols = recoversCrushedCols &&
+                               (outerNonEmptyCells <= 0 || newNonEmpty >= outerNonEmptyCells + 4);
+    if (!okSingleDrop && !okCrushedCols) return false;
+  }
 
   res.html = "<html><body><table>";
   for (int r = 0; r < R; ++r) {

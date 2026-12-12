@@ -293,6 +293,8 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
         continue;
 
       // Ensure no OTHER OCR box covers this checkbox candidate.
+      // Ignore an adjacent-column OCR box whose DB unclip slightly bled across a
+      // vertical grid line separating its center from this checkbox.
       bool coveredByOther = false;
       const double cCx = c.x + 0.5 * c.bw;
       for (size_t oi = 0; oi < ocrBoxes.size(); ++oi) {
@@ -300,6 +302,12 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
         const auto& other = ocrBoxes[oi];
         if (cCx >= other.rect.x1 && cCx <= other.rect.x2 &&
             cCy >= other.rect.y1 && cCy <= other.rect.y2) {
+          const double otherCx = 0.5 * (other.rect.x1 + other.rect.x2);
+          const int oy0 = std::min(c.y, (int)std::lround(other.rect.y1));
+          const int oy1 = std::max(c.y + c.bh, (int)std::lround(other.rect.y2));
+          if (crossesVLineBetween((int)std::lround(otherCx), (int)std::lround(cCx), oy0, oy1)) {
+            continue;
+          }
           coveredByOther = true;
           break;
         }
@@ -2417,16 +2425,33 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     // wired grid when >= 80% of OCR boxes are already matched: in that case outerRows <
     // ocrRows simply reflects multi-line wrapped paragraphs/lists inside tall wired cells,
     // and wireless reconstruction would shatter each cell into one row per text line.
+    int nonEmptyOcrCount = 0;
+    for (const auto& b : ocrBoxes) {
+      if (!b.text.empty()) ++nonEmptyOcrCount;
+    }
+    int outerNonEmptyCells = 0;
+    for (const auto& row : result.grid) {
+      for (const auto& cellText : row) {
+        if (!cellText.empty()) ++outerNonEmptyCells;
+      }
+    }
     const bool ocrWellMatched =
         ocrBoxes.empty() || matchedOcr >= (int)(ocrBoxes.size() * 0.80);
     const bool wiredMultilineProtected = strongWired && outerRows >= 3 && ocrWellMatched;
     const bool severeDrop =
         outerRows < (int)(ocrRows * 0.85) ||
         (ocrBoxes.size() >= 8 && matchedOcr < (int)(ocrBoxes.size() * 0.80));
-    if (!improved && severeDrop && !wiredMultilineProtected) {
+    const bool droppedFullRow =
+        outerRows >= 3 && outerRows < ocrRows && (nonEmptyOcrCount - matchedOcr) >= 4;
+    const bool colsCrushed =
+        !strongWired && nonEmptyOcrCount >= 12 && outerRows >= 3 &&
+        (nonEmptyOcrCount - outerNonEmptyCells) >= std::max(5, outerRows / 2);
+    if (!improved && (severeDrop || droppedFullRow || colsCrushed) && !wiredMultilineProtected) {
+      const bool useCrushedGutter = colsCrushed && !severeDrop && !droppedFullRow;
       TableResult wirelessRebuilt;
       if (reconstructWirelessTableFromOcr(bgr, ocrBoxes, outerRows, matchedOcr, outerChars,
-                                          &wirelessRebuilt)) {
+                                          &wirelessRebuilt, outerCols, outerNonEmptyCells,
+                                          droppedFullRow, useCrushedGutter)) {
         // Guard against the wireless rebuild splitting a multi-line cell into one row per
         // visual text line: `ocrRows` (distinct OCR text lines) over-counts real rows when
         // cells wrap, so "severeDrop" can fire on an already-good grid. If the rebuild
@@ -2800,6 +2825,52 @@ TableResult Recognizer::Impl::assembleTableResult(const cv::Mat& bgr,
       // cell text, which is far worse than the mild truncation this path repairs.
       const bool moreRows = detPopRows > curRows && detPopRows <= curRows + 2;
       const bool moreCols = detCols > curCols && detCols >= 3 && detCols <= curCols + 2;
+      // Embedded-table case: SLANet counts surrounding prose lines as extra rows while
+      // RT-DETR isolates the embedded table with strictly more columns (detPopRows < curRows
+      // && moreCols). Verify that OCR lines outside cellBoxes' vertical span are prose-like
+      // (<= 2 boxes per row) rather than missed multi-column table rows.
+      bool embeddedTableOnly = false;
+      int inBoxChars = 0;
+      if (!moreRows && moreCols && detPopRows >= 3 && detPopRows < curRows) {
+        double detX0 = 1e18, detY0 = 1e18, detX1 = -1e18, detY1 = -1e18;
+        for (const auto& cb : cellBoxes) {
+          detX0 = std::min(detX0, cb.x1);
+          detY0 = std::min(detY0, cb.y1);
+          detX1 = std::max(detX1, cb.x2);
+          detY1 = std::max(detY1, cb.y2);
+        }
+        std::vector<double> outY;
+        std::vector<double> outH;
+        for (const auto& ob : ocrBoxes) {
+          if (ob.text.empty()) continue;
+          const double cx = 0.5 * (ob.rect.x1 + ob.rect.x2);
+          const double cy = 0.5 * (ob.rect.y1 + ob.rect.y2);
+          if (cx >= detX0 - 6.0 && cx <= detX1 + 6.0 &&
+              cy >= detY0 - 6.0 && cy <= detY1 + 6.0) {
+            inBoxChars += (int)ob.text.size();
+          } else if (cy < detY0 - 6.0 || cy > detY1 + 6.0) {
+            outY.push_back(cy);
+            outH.push_back(std::max(1.0, ob.rect.y2 - ob.rect.y1));
+          }
+        }
+        if (!outY.empty() && inBoxChars >= 20) {
+          std::sort(outY.begin(), outY.end());
+          std::sort(outH.begin(), outH.end());
+          const double tol = std::max(6.0, outH[outH.size() / 2] * 0.7);
+          int maxBoxesInOutRow = 1, curRun = 1;
+          for (size_t i = 1; i < outY.size(); ++i) {
+            if (outY[i] - outY[i - 1] <= tol) {
+              ++curRun;
+              maxBoxesInOutRow = std::max(maxBoxesInOutRow, curRun);
+            } else {
+              curRun = 1;
+            }
+          }
+          if (maxBoxesInOutRow <= 2) {
+            embeddedTableOnly = true;
+          }
+        }
+      }
       if (moreRows || moreCols) {
         int curNonEmpty = 0, curChars = 0;
         for (const auto& row : result.grid) {
@@ -2810,24 +2881,33 @@ TableResult Recognizer::Impl::assembleTableResult(const cv::Mat& bgr,
             }
           }
         }
-        const int tryRows = moreRows ? detPopRows : curRows;
+        const int tryRows = (moreRows || embeddedTableOnly) ? detPopRows : curRows;
         const int tryCols = moreCols ? detCols : curCols;
         std::vector<std::vector<std::string>> geoGrid;
         std::vector<std::vector<CellSpan>> geoSpans;
         if (buildGeometryGrid(cellBoxes, ocrBoxes, tryRows, tryCols, &geoGrid, &geoSpans)) {
-          int geoNonEmpty = 0, geoChars = 0;
+          int geoNonEmpty = 0, geoChars = 0, geoRowsWiderThanCur = 0;
           for (const auto& row : geoGrid) {
+            int rowNonEmpty = 0;
             for (const auto& c : row) {
               if (!c.empty()) {
                 ++geoNonEmpty;
+                ++rowNonEmpty;
                 geoChars += (int)c.size();
               }
             }
+            if (rowNonEmpty > curCols) ++geoRowsWiderThanCur;
           }
-          const bool preservesText = geoChars >= (int)(curChars * 0.98);
-          const bool recoversCells = geoNonEmpty >= curNonEmpty + 2;
-          const bool recoversChars = geoChars >= curChars + 6 && geoNonEmpty >= curNonEmpty;
-          if (preservesText && (recoversCells || recoversChars)) {
+          bool accept = false;
+          if (embeddedTableOnly) {
+            accept = (geoChars >= (int)(inBoxChars * 0.98)) && (geoRowsWiderThanCur >= 2);
+          } else {
+            const bool preservesText = geoChars >= (int)(curChars * 0.98);
+            const bool recoversCells = geoNonEmpty >= curNonEmpty + 2;
+            const bool recoversChars = geoChars >= curChars + 6 && geoNonEmpty >= curNonEmpty;
+            accept = preservesText && (recoversCells || recoversChars);
+          }
+          if (accept) {
             result.grid = std::move(geoGrid);
             result.spans = std::move(geoSpans);
             if (matchedOcrCount) {
