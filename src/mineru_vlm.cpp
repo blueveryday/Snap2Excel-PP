@@ -1009,6 +1009,7 @@ struct VlmEngine::Impl {
     cparams.n_ubatch = 512;
     cparams.n_threads = effectiveThreads();
     cparams.n_threads_batch = effectiveThreads();
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     cparams.offload_kqv = useGpu;
     cparams.op_offload = useGpu;
     cparams.no_perf = true;

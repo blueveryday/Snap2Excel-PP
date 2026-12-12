@@ -244,7 +244,9 @@ inline double boxScoreFast(const cv::Mat& pred, const std::vector<cv::Point2f>& 
   shifted.reserve(box.size());
   for (const auto& p : box)
     shifted.emplace_back((int)(p.x - xmin), (int)(p.y - ymin));  // .astype(int32) truncates
-  cv::fillPoly(mask, std::vector<std::vector<cv::Point>>{shifted}, 1);
+  const cv::Point* ptsPtr = shifted.data();
+  const int npts = (int)shifted.size();
+  cv::fillPoly(mask, &ptsPtr, &npts, 1, 1);
   cv::Scalar m = cv::mean(pred(cv::Rect(xmin, ymin, xmax - xmin + 1, ymax - ymin + 1)), mask);
   return m[0];
 }
@@ -258,10 +260,8 @@ inline std::vector<std::vector<cv::Point>> dbPostprocess(const cv::Mat& pred,
   double widthScale = (double)srcW / width;
   double heightScale = (double)srcH / height;
 
-  cv::Mat b8;
-  bitmap.convertTo(b8, CV_8UC1, 255.0);
   std::vector<std::vector<cv::Point>> contours;
-  cv::findContours(b8, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+  cv::findContours(bitmap, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
 
   int num = std::min((int)contours.size(), cfg.maxCandidates);
   std::vector<std::vector<cv::Point>> boxes;
@@ -322,17 +322,16 @@ inline int recPaddedWidth(const cv::Mat& bgr, const RecConfig& cfg) {
 }
 
 // OCRReisizeNormImg::resize_norm_img
-inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg,
-                               int interp = cv::INTER_LINEAR) {
+inline void recPreprocessOneInto(const cv::Mat& bgr, const RecConfig& cfg, Tensor& t,
+                                 cv::Mat& resizedBuf, int interp = cv::INTER_LINEAR) {
   int imgC = cfg.imgC, imgH = cfg.imgH;
   int imgW = recPaddedWidth(bgr, cfg);
   int h = bgr.rows, w = bgr.cols;
 
   // recPaddedWidth already clamps to maxImgW, so the content is never wider than it.
-  cv::Mat resized;
   const double ratio = w / (double)h;
   const int resizedW = (int)std::ceil(imgH * ratio) > imgW ? imgW : (int)std::ceil(imgH * ratio);
-  cv::resize(bgr, resized, cv::Size(resizedW, imgH), 0.0, 0.0, interp);
+  cv::resize(bgr, resizedBuf, cv::Size(resizedW, imgH), 0.0, 0.0, interp);
 
   // (x / 255 - 0.5) / 0.5 in float32 via precomputed LUT directly from BGR to CHW.
   // Bit-identical to the reference formula while eliminating cv::split per crop.
@@ -346,16 +345,17 @@ inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg,
     }
     return a;
   }();
-  Tensor t;
   t.shape = {1, imgC, imgH, imgW};
   const size_t plane = (size_t)imgH * (size_t)imgW;
-  t.data.assign((size_t)imgC * plane, 0.0f);
+  const size_t totalFloats = (size_t)imgC * plane;
+  t.data.resize(totalFloats);
+  std::fill(t.data.begin(), t.data.end(), 0.0f);
   if (imgC == 3) {
     float* dst0 = t.data.data();
     float* dst1 = dst0 + plane;
     float* dst2 = dst1 + plane;
     for (int y = 0; y < imgH; ++y) {
-      const uchar* src = resized.ptr<uchar>(y);
+      const uchar* src = resizedBuf.ptr<uchar>(y);
       const size_t off = (size_t)y * (size_t)imgW;
       for (int x = 0; x < resizedW; ++x) {
         dst0[off + (size_t)x] = kRecLut[src[3 * x]];
@@ -365,7 +365,7 @@ inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg,
     }
   } else {
     std::vector<cv::Mat> ch;
-    cv::split(resized, ch);
+    cv::split(resizedBuf, ch);
     for (int c = 0; c < imgC; ++c) {
       float* dst = t.data.data() + (size_t)c * plane;
       for (int y = 0; y < imgH; ++y) {
@@ -375,6 +375,13 @@ inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg,
       }
     }
   }
+}
+
+inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg,
+                               int interp = cv::INTER_LINEAR) {
+  Tensor t;
+  cv::Mat resizedBuf;
+  recPreprocessOneInto(bgr, cfg, t, resizedBuf, interp);
   return t;
 }
 
@@ -633,12 +640,22 @@ class RecModel {
 
     while ((int)clones_.size() < workers - 1) clones_.push_back(eng_.clone());
 
+    // Disable OpenCV's internal thread pool while N worker threads resize tiny crops
+    // concurrently, preventing N*M thread oversubscription on multi-core CPUs.
+    struct CvThreadsGuard {
+      int prev = cv::getNumThreads();
+      CvThreadsGuard() { cv::setNumThreads(0); }
+      ~CvThreadsGuard() { cv::setNumThreads(prev); }
+    } cvGuard;
+
     std::atomic<int> next{0};
     std::atomic<int> done{0};
     std::atomic<bool> aborted{false};
     auto worker = [&](int wi) {
       // Worker 0 uses the original predictor; the rest use the clones.
       Engine* eng = wi == 0 ? &eng_ : &clones_[(size_t)wi - 1];
+      Tensor in, res;
+      cv::Mat resizedBuf;
       for (;;) {
         if (cancel && cancel->load()) {
           aborted = true;
@@ -646,8 +663,8 @@ class RecModel {
         }
         const int i = next.fetch_add(1);
         if (i >= total) return;
-        Tensor in = recPreprocessOne(crops[(size_t)i], cfg_);
-        Tensor res = eng->runSingle(in);
+        recPreprocessOneInto(crops[(size_t)i], cfg_, in, resizedBuf);
+        eng->runSingleInto(in, res);
         out[(size_t)i] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
         const int d = ++done;
         if (onProgress) onProgress(d, total);
@@ -681,10 +698,20 @@ class RecModel {
 
     while ((int)clones_.size() < workers - 1) clones_.push_back(eng_.clone());
 
+    // Disable OpenCV's internal thread pool while N worker threads resize tiny crops
+    // concurrently, preventing N*M thread oversubscription on multi-core CPUs.
+    struct CvThreadsGuard {
+      int prev = cv::getNumThreads();
+      CvThreadsGuard() { cv::setNumThreads(0); }
+      ~CvThreadsGuard() { cv::setNumThreads(prev); }
+    } cvGuard;
+
     std::atomic<int> next{0};
     std::atomic<bool> aborted{false};
     auto worker = [&](int wi) {
       Engine* eng = wi == 0 ? &eng_ : &clones_[(size_t)wi - 1];
+      Tensor in, res;
+      cv::Mat resizedBuf;
       for (;;) {
         if (cancel && cancel->load()) {
           aborted = true;
@@ -695,8 +722,8 @@ class RecModel {
         const cv::Mat& crop = crops[(size_t)i];
         if (crop.empty()) continue;
         cv::Mat sharp = enhanceRecCrop(crop);
-        Tensor in = recPreprocessOne(sharp, cfg_, cv::INTER_CUBIC);
-        Tensor res = eng->runSingle(in);
+        recPreprocessOneInto(sharp, cfg_, in, resizedBuf, cv::INTER_CUBIC);
+        eng->runSingleInto(in, res);
         out[(size_t)i] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
       }
     };
@@ -783,25 +810,31 @@ class StructModel {
     cv::Mat resized;
     cv::resize(bgr, resized, cv::Size(wResize, hResize));
 
-    // Normalize one channel at a time into the zero-padded CHW tensor. Splitting the
-    // 8-bit image first (convertTo is exact for uchar) keeps the same values while
-    // avoiding a float HWC copy, merge, padded copy and second split.
-    std::vector<cv::Mat> ch;
-    cv::split(resized, ch);
+    // Single-pass LUT normalization from interleaved BGR directly into the zero-padded CHW
+    // tensor, eliminating cv::split, convertTo, and per-channel float Mat allocations.
+    float lut[3][256];
+    for (int c = 0; c < 3; ++c) {
+      const float alpha = (float)((1.0 / 255.0) / std_[c]);
+      const float beta = (float)(-mean_[c] / std_[c]);
+      for (int v = 0; v < 256; ++v) lut[c][v] = (float)v * alpha + beta;
+    }
     Tensor in;
     in.shape = {1, 3, padSize_, padSize_};
-    in.data.assign((size_t)3 * padSize_ * padSize_, 0.0f);
-    for (int c = 0; c < 3; ++c) {
-      float alpha = (float)((1.0 / 255.0) / std_[c]);
-      float beta = (float)(-mean_[c] / std_[c]);
-      cv::Mat f;
-      ch[c].convertTo(f, CV_32F);
-      f = f * alpha + beta;
-      float* dst = in.data.data() + (size_t)c * padSize_ * padSize_;
-      const int rows = std::min(f.rows, padSize_);
-      const int cols = std::min(f.cols, padSize_);
-      for (int y = 0; y < rows; ++y)
-        std::memcpy(dst + (size_t)y * padSize_, f.ptr<float>(y), sizeof(float) * (size_t)cols);
+    const size_t plane = (size_t)padSize_ * (size_t)padSize_;
+    in.data.assign(3 * plane, 0.0f);
+    float* dst0 = in.data.data();
+    float* dst1 = dst0 + plane;
+    float* dst2 = dst1 + plane;
+    const int rows = std::min(resized.rows, padSize_);
+    const int cols = std::min(resized.cols, padSize_);
+    for (int y = 0; y < rows; ++y) {
+      const uchar* row = resized.ptr<uchar>(y);
+      const size_t off = (size_t)y * (size_t)padSize_;
+      for (int x = 0; x < cols; ++x) {
+        dst0[off + (size_t)x] = lut[0][row[3 * x]];
+        dst1[off + (size_t)x] = lut[1][row[3 * x + 1]];
+        dst2[off + (size_t)x] = lut[2][row[3 * x + 2]];
+      }
     }
 
     auto outs = eng_.run({{"x", in}});

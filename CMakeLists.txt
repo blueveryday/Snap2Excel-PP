@@ -55,6 +55,7 @@ target_link_directories(table_rec_core PUBLIC
   ${PDFIUM_ROOT}/lib)
 
 # MSVC: statically link the CRT to match the static OpenCV build.
+target_compile_definitions(table_rec_core PUBLIC NOMINMAX)
 target_compile_options(table_rec_core PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/O2>)
 # /W4 /WX makes the highest warning level fatal for our code. It is applied per source
 # so vendored translation units can stay at /W0 without cl's "overriding /W4 with /W0"
@@ -70,7 +71,7 @@ target_link_libraries(table_rec_core PUBLIC
   opencv_imgcodecs500 opencv_imgproc500 opencv_geometry500
   opencv_flann500 opencv_features500 opencv_core500
   winhttp windowscodecs ole32 bcrypt runtimeobject shcore
-  libjpeg-turbo libpng zlib libclapack pdfium.dll)
+  libjpeg-turbo libpng zlib libclapack pdfium.dll.lib)
 
 if (HAS_NATIVE_LLAMA)
   target_compile_definitions(table_rec_core PUBLIC SNAP2EXCEL_ENABLE_LLAMA=1)

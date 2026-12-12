@@ -34,38 +34,47 @@ class ClsModel {
   // Returns the label and confidence score of the argmax prediction.
   std::pair<std::string, double> classifyWithScore(const cv::Mat& bgrIn) {
     // ResizeImage resize_short=256, CropImage size=224 (center), Normalize, ToCHW.
-    // Resizing before the BGR->RGB swap avoids a full-resolution colour copy; resize is
-    // per-channel, so the two operations commute exactly.
+    // Single-pass LUT directly swaps BGR->RGB and normalizes into planar CHW float32.
     int h = bgrIn.rows, w = bgrIn.cols;
     double scale = 256.0 / std::min(h, w);
     int hResize = (int)pyRound(h * scale);
     int wResize = (int)pyRound(w * scale);
-    cv::Mat resizedBgr, resized;
+    cv::Mat resizedBgr;
     cv::resize(bgrIn, resizedBgr, cv::Size(wResize, hResize));
-    cv::cvtColor(resizedBgr, resized, cv::COLOR_BGR2RGB);  // ReadImage(format="RGB")
 
-    int cw = 224, ch = 224;
-    int x1 = std::max(0, (resized.cols - cw) / 2);
-    int y1 = std::max(0, (resized.rows - ch) / 2);
-    cv::Mat cropped = resized(cv::Rect(x1, y1, cw, ch)).clone();
+    const int cw = 224, ch = 224;
+    const int x1 = std::max(0, (resizedBgr.cols - cw) / 2);
+    const int y1 = std::max(0, (resizedBgr.rows - ch) / 2);
+    const cv::Mat cropped = resizedBgr(cv::Rect(x1, y1, cw, ch));
 
-    cv::Mat f;
-    cropped.convertTo(f, CV_32FC3);
-    std::vector<cv::Mat> chans;
-    cv::split(f, chans);
-    const double mean[3] = {0.485, 0.456, 0.406};
-    const double stdv[3] = {0.229, 0.224, 0.225};
-    for (int c = 0; c < 3; ++c) {
-      float alpha = (float)((1.0 / 255.0) / stdv[c]);
-      float beta = (float)(-mean[c] / stdv[c]);
-      chans[c] = chans[c] * alpha + beta;
-    }
+    static const auto kClsLut = []() {
+      std::array<std::array<float, 256>, 3> lut{};
+      const double mean[3] = {0.485, 0.456, 0.406};
+      const double stdv[3] = {0.229, 0.224, 0.225};
+      for (int c = 0; c < 3; ++c) {
+        const float alpha = (float)((1.0 / 255.0) / stdv[c]);
+        const float beta = (float)(-mean[c] / stdv[c]);
+        for (int v = 0; v < 256; ++v) lut[(size_t)c][(size_t)v] = (float)v * alpha + beta;
+      }
+      return lut;
+    }();
     Tensor in;
     in.shape = {1, 3, ch, cw};
-    in.data.resize((size_t)3 * ch * cw);
-    for (int c = 0; c < 3; ++c)
-      std::memcpy(in.data.data() + (size_t)c * ch * cw, chans[c].ptr<float>(),
-                  sizeof(float) * (size_t)ch * cw);
+    const size_t plane = (size_t)ch * (size_t)cw;
+    in.data.resize(3 * plane);
+    float* dst0 = in.data.data();
+    float* dst1 = dst0 + plane;
+    float* dst2 = dst1 + plane;
+    for (int y = 0; y < ch; ++y) {
+      const uchar* row = cropped.ptr<uchar>(y);
+      const size_t off = (size_t)y * (size_t)cw;
+      for (int x = 0; x < cw; ++x) {
+        // BGR -> RGB: R=row[3*x+2], G=row[3*x+1], B=row[3*x+0]
+        dst0[off + (size_t)x] = kClsLut[0][row[3 * x + 2]];
+        dst1[off + (size_t)x] = kClsLut[1][row[3 * x + 1]];
+        dst2[off + (size_t)x] = kClsLut[2][row[3 * x]];
+      }
+    }
 
     Tensor out = eng_.runSingle(in);
     int best = 0;
@@ -102,22 +111,31 @@ class CellDetModel {
   std::vector<Box> detect(const cv::Mat& bgrIn, double threshold) {
     int h = bgrIn.rows, w = bgrIn.cols;
     const int target = 640;
-    // Resize (keep_ratio=False) -> (640, 640); Normalize none; Permute. Resizing before
-    // the colour swap keeps a full-resolution copy of the image out of memory; resize is
-    // per-channel, so the result is identical.
-    cv::Mat resizedBgr, resized;
+    // Resize (keep_ratio=False) -> (640, 640); Normalize none; Permute.
+    // Single-pass LUT swaps BGR->RGB and scales by 1/255 directly into planar CHW.
+    cv::Mat resizedBgr;
     cv::resize(bgrIn, resizedBgr, cv::Size(target, target), 0, 0, cv::INTER_CUBIC);
-    cv::cvtColor(resizedBgr, resized, cv::COLOR_BGR2RGB);  // ReadImage(format="RGB")
 
+    static const std::array<float, 256> kScaleLut = [] {
+      std::array<float, 256> a{};
+      for (int i = 0; i < 256; ++i) a[(size_t)i] = (float)i * (1.0f / 255.0f);
+      return a;
+    }();
     Tensor img;
     img.shape = {1, 3, target, target};
-    img.data.resize((size_t)3 * target * target);
-    std::vector<cv::Mat> chans;
-    cv::split(resized, chans);
-    for (int c = 0; c < 3; ++c) {
-      const uint8_t* src = chans[c].ptr<uint8_t>();
-      float* dst = img.data.data() + (size_t)c * target * target;
-      for (size_t k = 0; k < (size_t)target * target; ++k) dst[k] = (float)src[k] * (1.0f / 255.0f);
+    const size_t plane = (size_t)target * (size_t)target;
+    img.data.resize(3 * plane);
+    float* dst0 = img.data.data();
+    float* dst1 = dst0 + plane;
+    float* dst2 = dst1 + plane;
+    for (int y = 0; y < target; ++y) {
+      const uchar* row = resizedBgr.ptr<uchar>(y);
+      const size_t off = (size_t)y * (size_t)target;
+      for (int x = 0; x < target; ++x) {
+        dst0[off + (size_t)x] = kScaleLut[row[3 * x + 2]];
+        dst1[off + (size_t)x] = kScaleLut[row[3 * x + 1]];
+        dst2[off + (size_t)x] = kScaleLut[row[3 * x]];
+      }
     }
 
     Tensor imShape;
@@ -224,6 +242,23 @@ class OcrPipeline {
 
   void setRefine(bool refine) { refine_ = refine; }
 
+  // Preloads the recognition model (and its predictor clones) so parallel OCR/table
+  // branches do not stall `load_rec` behind `load_cell` on Paddle's global createMutex.
+  void preloadRec() {
+    if (rec_) return;
+    StageTimer lt("load_rec");
+    // Recognition is a stream of many tiny crops: one crop under-utilizes the CPU, so
+    // throughput comes from running several crops at once on predictor clones rather
+    // than from intra-op threads (which add OMP dispatch overhead per 48-px crop).
+    // Each clone is therefore single-threaded, and the number of clones scales with
+    // the physical cores.
+    const int workers = recWorkers_ > 0 ? recWorkers_ : detectHardwareProfile().recWorkers;
+    EngineOptions opt = recOpt_;
+    opt.threads = 1;
+    rec_ = std::make_unique<RecModel>(recDir_, opt);
+    rec_->setWorkers(workers);
+  }
+
   // True for images so tall that DB detection must run on horizontal bands (see
   // detectTextPolys). Callers also use this to enable rule-based table recovery.
   static bool isExtremeTall(int rows, int cols) {
@@ -235,6 +270,9 @@ class OcrPipeline {
     int pdfDetLimit = 1600;         // DB det long-side limit for cropped PDF pages
     double pdfRefineThresh = 0.88;  // re-recognize PDF crops scoring below this threshold
     int pdfRefineMaxBoxes = 48;     // cap refined crops per page to bound latency
+    // Pre-detected polygons from an unscaled autoOrient probe on the exact same image,
+    // avoiding a duplicate DetModel inference pass.
+    const std::vector<std::vector<cv::Point>>* precomputedPolys = nullptr;
   };
 
   // `refinePolys` runs on the detected polygons before cropping; the caller uses it
@@ -247,7 +285,11 @@ class OcrPipeline {
                           const PolyRefiner& refinePolys = nullptr,
                           const RunOptions& runOpt = RunOptions{}) {
     std::vector<std::vector<cv::Point>> polys;
-    {
+    if (runOpt.precomputedPolys && !isExtremeTall(bgr.rows, bgr.cols)) {
+      polys = *runOpt.precomputedPolys;
+      if (refinePolys) polys = refinePolys(bgr, polys);
+      if (!reuseModels_) det_.reset();
+    } else {
       if (!det_) {
         StageTimer lt("load_det");
         det_ = std::make_unique<DetModel>(detDir_, detOpt_);
@@ -318,42 +360,57 @@ class OcrPipeline {
       return (hi - lo) < 14;
     };
 
-    // Crop every poly, sort crops by aspect ratio, recognize, then map back.
+    // Crop every poly (in parallel on multi-core CPUs when there are many boxes), sort
+    // crops by aspect ratio descending (widest first to avoid tail latency), recognize,
+    // then map back.
     struct Item { int idx; double ratio; };
     std::vector<Item> order;
     order.reserve(polys.size());
     std::vector<cv::Mat> crops(polys.size());
     std::vector<char> cropRotated(polys.size(), 0);
-    for (int i = 0; i < (int)polys.size(); ++i) {
-      bool rotated = false;
-      crops[(size_t)i] = runOpt.isPdfPage
-                             ? cropByQuadPdf(bgr, polys[(size_t)i], medianBoxHeight, &rotated)
-                             : cropByQuad(bgr, polys[(size_t)i], medianBoxHeight, &rotated);
-      cropRotated[(size_t)i] = rotated ? 1 : 0;
+    const int nPolys = (int)polys.size();
+    const int cropWorkers =
+        nPolys >= 32 ? std::min(nPolys, std::max(1, recWorkers_ > 0 ? recWorkers_ : 4)) : 1;
+    if (cropWorkers <= 1) {
+      for (int i = 0; i < nPolys; ++i) {
+        bool rotated = false;
+        crops[(size_t)i] = runOpt.isPdfPage
+                               ? cropByQuadPdf(bgr, polys[(size_t)i], medianBoxHeight, &rotated)
+                               : cropByQuad(bgr, polys[(size_t)i], medianBoxHeight, &rotated);
+        cropRotated[(size_t)i] = rotated ? 1 : 0;
+      }
+    } else {
+      std::atomic<int> nextCrop{0};
+      auto cropWorker = [&]() {
+        for (;;) {
+          const int i = nextCrop.fetch_add(1);
+          if (i >= nPolys) return;
+          bool rotated = false;
+          crops[(size_t)i] = runOpt.isPdfPage
+                                 ? cropByQuadPdf(bgr, polys[(size_t)i], medianBoxHeight, &rotated)
+                                 : cropByQuad(bgr, polys[(size_t)i], medianBoxHeight, &rotated);
+          cropRotated[(size_t)i] = rotated ? 1 : 0;
+        }
+      };
+      std::vector<std::thread> cThreads;
+      cThreads.reserve((size_t)cropWorkers - 1);
+      for (int w = 1; w < cropWorkers; ++w) cThreads.emplace_back(cropWorker);
+      cropWorker();
+      for (auto& t : cThreads) t.join();
+    }
+    for (int i = 0; i < nPolys; ++i) {
       if (runOpt.isPdfPage && isBlankCrop(crops[(size_t)i])) continue;
       double ratio = (double)crops[(size_t)i].cols / (double)std::max(1, crops[(size_t)i].rows);
       order.push_back({i, ratio});
     }
     std::stable_sort(order.begin(), order.end(),
-                     [](const Item& a, const Item& b) { return a.ratio < b.ratio; });
+                     [](const Item& a, const Item& b) { return a.ratio > b.ratio; });
 
     const int total = (int)order.size();
     if (onRecProgress) onRecProgress(0, total);
     if (cancel && cancel->load()) return {};
 
-    if (!rec_) {
-      StageTimer lt("load_rec");
-      // Recognition is a stream of many tiny crops: one crop under-utilizes the CPU, so
-      // throughput comes from running several crops at once on predictor clones rather
-      // than from intra-op threads (which add OMP dispatch overhead per 48-px crop).
-      // Each clone is therefore single-threaded, and the number of clones scales with
-      // the physical cores.
-      const int workers = recWorkers_ > 0 ? recWorkers_ : detectHardwareProfile().recWorkers;
-      EngineOptions opt = recOpt_;
-      opt.threads = 1;
-      rec_ = std::make_unique<RecModel>(recDir_, opt);
-      rec_->setWorkers(workers);
-    }
+    preloadRec();
     std::vector<RecModel::Result> results(polys.size());
     {
       StageTimer rt("run_rec");
@@ -490,7 +547,8 @@ class OcrPipeline {
   // sees what run() would see. Its polygons are advisory only and are never fed back into
   // run(), so upright-page detection/output is unchanged.
   std::vector<std::vector<cv::Point>> detectOnly(const cv::Mat& bgr, std::vector<double>* scores,
-                                                 const std::atomic<bool>* cancel = nullptr) {
+                                                 const std::atomic<bool>* cancel = nullptr,
+                                                 bool keepDetLoaded = false) {
     if (!det_) {
       StageTimer lt("load_det");
       det_ = std::make_unique<DetModel>(detDir_, detOpt_);
@@ -504,7 +562,7 @@ class OcrPipeline {
     det_->config().boxThresh = 0.4;
     det_->config().unclipRatio = 1.5;
     std::vector<std::vector<cv::Point>> polys = detectTextPolys(bgr, cancel, {}, scores);
-    if (!reuseModels_) det_.reset();
+    if (!reuseModels_ && !keepDetLoaded) det_.reset();
     return polys;
   }
 
@@ -513,14 +571,7 @@ class OcrPipeline {
       const std::vector<cv::Mat>& crops, const std::atomic<bool>* cancel = nullptr) {
     std::vector<std::pair<std::string, double>> out;
     if (crops.empty()) return out;
-    if (!rec_) {
-      StageTimer lt("load_rec");
-      const int workers = recWorkers_ > 0 ? recWorkers_ : detectHardwareProfile().recWorkers;
-      EngineOptions opt = recOpt_;
-      opt.threads = 1;
-      rec_ = std::make_unique<RecModel>(recDir_, opt);
-      rec_->setWorkers(workers);
-    }
+    preloadRec();
     std::vector<RecModel::Result> res = rec_->recognizeMany(crops, cancel);
     if (!reuseModels_) rec_.reset();
     out.reserve(res.size());

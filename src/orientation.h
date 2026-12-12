@@ -45,7 +45,7 @@ struct Config {
   double conf180Gain = 0.10;     // 180 accepted only if conf improves by this
   double scoreMargin = 0.15;     // commit only with an absolute orientation-score gain
   double scoreRatio = 1.5;       // ... and a relative gain
-  int probeMaxSide = 1024;       // downscale the probe copy to this long side
+  int probeMaxSide = 1600;       // downscale the probe copy to this long side (matches DetModel <=1600 threshold)
 };
 
 struct Stats {
@@ -113,6 +113,9 @@ struct OrientationDecision {
   double origScore = 0.0;
   double candScore = 0.0;
   const char* reason = "";
+  // Populated when the probe ran on the original unscaled image (maxSide <= probeMaxSide)
+  // and returned degrees == 0, so downstream OCR can reuse the detection polygons directly.
+  std::vector<std::vector<cv::Point>> fullPolys;
 };
 
 // det: returns polygons + per-box scores for one image.
@@ -202,16 +205,20 @@ inline OrientationDecision decideOrientation(const cv::Mat& bgr, const DetFn& de
     d.reason = "cancel";
     return d;
   }
-  if (d.stats.n < cfg.minBoxes) {
-    d.reason = "too_few_boxes";
+  const bool unscaledProbe = (base.data == bgr.data && base.rows == bgr.rows && base.cols == bgr.cols);
+  auto finishUpright = [&](const char* rsn) -> OrientationDecision {
+    d.reason = rsn;
+    if (d.degrees == 0 && unscaledProbe) d.fullPolys = std::move(p0);
     return d;
+  };
+  if (d.stats.n < cfg.minBoxes) {
+    return finishUpright("too_few_boxes");
   }
 
   const bool vertical = (d.stats.vFrac >= cfg.vFracEnter && d.stats.hFrac <= cfg.hFracMaxV);
   const bool horizontal = (d.stats.hFrac >= cfg.hFracH);
   if (!vertical && !horizontal) {
-    d.reason = "ambiguous_axis";
-    return d;
+    return finishUpright("ambiguous_axis");
   }
 
   if (vertical) {
@@ -250,8 +257,7 @@ inline OrientationDecision decideOrientation(const cv::Mat& bgr, const DetFn& de
   // every upright page (fast path when detection is already confident).
   d.axis = 2;
   if (d.stats.meanDb >= cfg.dbMeanFastPath) {
-    d.reason = "upright_fast";
-    return d;
+    return finishUpright("upright_fast");
   }
   const double c0 = recConfidence(base, 0, det, rec, cfg, cancel);
   const double c180 = recConfidence(base, 180, det, rec, cfg, cancel);
@@ -269,8 +275,7 @@ inline OrientationDecision decideOrientation(const cv::Mat& bgr, const DetFn& de
       return d;
     }
   }
-  d.reason = "upright";
-  return d;
+  return finishUpright("upright");
 }
 
 }  // namespace orientation

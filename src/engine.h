@@ -26,6 +26,7 @@ namespace tr {
 // and high-resolution limits to the user's machine without changing model precision.
 struct HardwareProfile {
   int physicalCores = 2;
+  int logicalCores = 2;
   int perfCores = 2;       // P-cores on hybrid CPUs (EfficiencyClass == max); == physicalCores otherwise
   uint64_t totalRamMB = 0;
   uint64_t availRamMB = 0;
@@ -65,8 +66,9 @@ inline HardwareProfile detectHardwareProfile() {
       }
     }
   }
+  const unsigned hw = std::thread::hardware_concurrency();
+  hp.logicalCores = (int)std::max(1u, hw);
   if (totalPhys <= 0) {
-    const unsigned hw = std::thread::hardware_concurrency();
     totalPhys = (int)std::max(1u, hw / 2);
     hp.physicalCores = totalPhys;
     hp.perfCores = totalPhys;
@@ -89,26 +91,30 @@ inline HardwareProfile detectHardwareProfile() {
   hp.highMemory = (hp.availRamMB >= 8192ULL);
   hp.allowParallelBranches = !hp.lowMemory && hp.physicalCores >= 4;
 
-  // det/cell are memory-bandwidth bound past ~4 threads, and hybrid E-cores can stall
+  // det/cell are memory-bandwidth bound past ~4-6 threads, and hybrid E-cores can stall
   // OpenMP barriers, so size intra-op threads from P-cores.
   if (hp.allowParallelBranches) {
-    hp.tableBranchThreads = std::clamp(hp.perfCores / 2, 1, 4);
+    hp.tableBranchThreads = std::clamp(hp.perfCores / 2, 1, 6);
   } else {
-    hp.tableBranchThreads = std::clamp(hp.perfCores, 1, 6);
+    hp.tableBranchThreads = std::clamp(hp.perfCores, 1, 8);
   }
 
-  // Scale RecModel predictor clones to both cores and available RAM (each clone owns
-  // activation buffers while sharing weights).
+  // Scale RecModel predictor clones to cores, SMT, and available RAM (each clone owns
+  // activation buffers while sharing weights). On SMT CPUs, 1.5x perfCores keeps execution
+  // units busy across OpenCV crop preprocessing and Paddle inference.
+  const bool hasSmt = hp.logicalCores > hp.physicalCores;
   if (hp.lowMemory) {
     hp.recWorkers = std::clamp(hp.physicalCores, 1, 2);
     hp.detHighResLimit = 1280;
     hp.onednnCacheCapacity = 50;
   } else if (hp.highMemory) {
-    hp.recWorkers = std::clamp(hp.physicalCores, 2, 12);
+    const int smtTarget = hasSmt ? (hp.perfCores + hp.perfCores / 2) : hp.perfCores;
+    hp.recWorkers = std::clamp(std::max(hp.physicalCores, smtTarget), 2, 16);
     hp.detHighResLimit = 1440;
     hp.onednnCacheCapacity = 200;
   } else {
-    hp.recWorkers = std::clamp(hp.perfCores, 1, 4);
+    const int smtTarget = hasSmt ? (hp.perfCores + hp.perfCores / 2) : hp.perfCores;
+    hp.recWorkers = std::clamp(smtTarget, 1, 6);
     hp.detHighResLimit = 1440;
     hp.onednnCacheCapacity = 100;
   }
@@ -320,6 +326,8 @@ class Engine {
     if (!pred_)
       throw std::runtime_error("模型加载失败：" + modelDir +
                                "（模型文件可能已损坏或与当前程序不兼容）");
+    inputNames_ = pred_->GetInputNames();
+    outputNames_ = pred_->GetOutputNames();
   }
 
   // Runs the model. Output tensors are returned in GetOutputNames() order.
@@ -332,7 +340,8 @@ class Engine {
     }
     if (!pred_->Run()) throw std::runtime_error("paddle Run() failed");
     std::vector<Tensor> out;
-    for (const auto& name : pred_->GetOutputNames()) {
+    out.reserve(outputNames_.size());
+    for (const auto& name : outputNames_) {
       auto t = pred_->GetOutputHandle(name);
       Tensor r;
       r.shape = t->shape();
@@ -353,10 +362,38 @@ class Engine {
     return out;
   }
 
+  // Zero-allocation single-input/single-output path: reuses `out.data` capacity across calls.
+  void runSingleInto(const Tensor& in, Tensor& out) {
+    if (inputNames_.size() != 1) throw std::runtime_error("model expects != 1 input");
+    if (outputNames_.size() != 1) throw std::runtime_error("model expects != 1 output");
+    auto tin = pred_->GetInputHandle(inputNames_[0]);
+    tin->Reshape(in.shape);
+    tin->CopyFromCpu(in.data.data());
+    if (!pred_->Run()) throw std::runtime_error("paddle Run() failed");
+    auto tout = pred_->GetOutputHandle(outputNames_[0]);
+    out.shape = tout->shape();
+    out.dtype = (int)tout->type();
+    const int64_t n = out.shape.empty() ? 0 : numel(out.shape);
+    if (out.dtype == 0) {
+      out.data.resize((size_t)n);
+      if (n) tout->CopyToCpu(out.data.data());
+    } else if (out.dtype == 1) {
+      out.raw.resize((size_t)n * 8);
+      if (n) tout->CopyToCpu(reinterpret_cast<int64_t*>(out.raw.data()));
+    } else {
+      out.raw.resize((size_t)n * 4);
+      if (n) tout->CopyToCpu(reinterpret_cast<int32_t*>(out.raw.data()));
+    }
+  }
+
   Tensor runSingle(const Tensor& in) {
-    auto names = pred_->GetInputNames();
-    if (names.size() != 1) throw std::runtime_error("model expects != 1 input");
-    return run({{names[0], in}}).front();
+    if (inputNames_.size() != 1) throw std::runtime_error("model expects != 1 input");
+    if (outputNames_.size() == 1) {
+      Tensor out;
+      runSingleInto(in, out);
+      return out;
+    }
+    return run({{inputNames_[0], in}}).front();
   }
 
   static int64_t numel(const std::vector<int>& shape) {
@@ -379,6 +416,8 @@ class Engine {
 
  private:
   std::shared_ptr<paddle_infer::Predictor> pred_;
+  std::vector<std::string> inputNames_;
+  std::vector<std::string> outputNames_;
   bool usingGpu_ = false;
 };
 

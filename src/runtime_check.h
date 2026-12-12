@@ -85,6 +85,17 @@ inline std::wstring checkLocalRuntime(
       L"（虚拟机 / 云桌面需在宿主机开启 AVX 透传）。";
   if (!cpuHasAvx()) return kAvxMessage;
 
+  // Disable Intel OpenMP spin-waiting (default KMP_BLOCKTIME=200ms) before libiomp5md.dll
+  // initializes. When OCR and table branches run concurrently—or on laptops with tight
+  // TDP budgets—200ms busy-wait loops starve sibling threads and waste thermal headroom.
+  auto setEnvIfUnset = [](const wchar_t* name, const wchar_t* val) {
+    if (GetEnvironmentVariableW(name, nullptr, 0) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+      SetEnvironmentVariableW(name, val);
+    }
+  };
+  setEnvIfUnset(L"KMP_BLOCKTIME", L"0");
+  setEnvIfUnset(L"OMP_WAIT_POLICY", L"PASSIVE");
+
   // Dependency order of the prebuilt Paddle chain: mkldnn needs vcomp140, phi needs
   // common + (optional mkldnn/libiomp5md on MKL builds, plus CUDA/cuDNN on GPU builds),
   // and paddle_inference needs all of them. MKL/OpenMP DLLs are preloaded when present

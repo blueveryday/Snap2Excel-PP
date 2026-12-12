@@ -506,6 +506,9 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
   if (useGpuRuntime) {
     impl_->hwProfile.allowParallelBranches = false;
     impl_->hwProfile.recWorkers = 1;
+  } else if (const char* envW = std::getenv("SNAP2EXCEL_REC_WORKERS"); envW && *envW) {
+    const int parsed = std::atoi(envW);
+    if (parsed >= 1) impl_->hwProfile.recWorkers = parsed;
   }
   TR_LOG_INFO("recognizer",
               "init algo=%d reuse=%d cores=%d/%d mem_low=%d mem_high=%d parallel=%d rec_workers=%d paddle_gpu=%d",
@@ -1765,6 +1768,13 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
   };
 
   if (parallelBranches) {
+    // Preload RecModel before spawning tblThread so load_rec (~150 ms) does not stall
+    // for 3-6 s on Engine's createMutex behind load_cell.
+    if (!ocr)
+      ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                          engineOpts.rec, hwProfile.recWorkers,
+                                          hwProfile.detHighResLimit, effRefine);
+    ocr->preloadRec();
     std::atomic<int> ocrLocal{0}, tblLocal{0};
     std::mutex progressMutex;
     int lastPct = -1;
@@ -1972,6 +1982,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   // parity holds. The rotation is applied before every stage, so no coordinate remapping
   // is needed downstream.
   cv::Mat orientedIn = bgrIn;
+  std::vector<std::vector<cv::Point>> precomputedOrientPolys;
+  bool hasPrecomputedOrientPolys = false;
   if (dirs.enhance.autoOrient && !dirs.useCloudOcr) {
     auto ensureOcr = [&]() -> OcrPipeline& {
       // Auto mode resolves its refine flag only after preprocessing detection below;
@@ -1985,19 +1997,22 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     };
     ensureOcr();
     auto detFn = [&](const cv::Mat& img, std::vector<double>* sc) {
-      return ocr->detectOnly(img, sc, cancel);
+      return ocr->detectOnly(img, sc, cancel, /*keepDetLoaded=*/true);
     };
     auto recFn = [&](const std::vector<cv::Mat>& crops) {
       return ocr->recognizeCrops(crops, cancel);
     };
     report(3, L"正在检测页面方向…");
-    const orientation::OrientationDecision dec =
+    orientation::OrientationDecision dec =
         orientation::decideOrientation(bgrIn, detFn, recFn, orientation::Config{}, cancel);
     if (dec.degrees != 0) {
       TR_LOG_INFO("orient", "rotated degrees=%d reason=%s", dec.degrees, dec.reason);
       orientedIn = orientation::rotateMat(bgrIn, dec.degrees);
       std::wstring msg = L"正在校正页面方向(" + std::to_wstring(dec.degrees) + L"°)…";
       report(6, msg.c_str());
+    } else if (!dec.fullPolys.empty()) {
+      precomputedOrientPolys = std::move(dec.fullPolys);
+      hasPrecomputedOrientPolys = true;
     }
     if (const char* dbg = std::getenv("SNAP2EXCEL_ORIENT_DEBUG")) {
       if (*dbg)
@@ -2079,6 +2094,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         ocrOpt.pdfDetLimit =
             hwProfile.lowMemory ? 1280 : (hwProfile.highMemory ? 1920 : 1600);
       }
+      if (hasPrecomputedOrientPolys && bgr.data == bgrIn.data && bgr.rows == bgrIn.rows &&
+          bgr.cols == bgrIn.cols) {
+        ocrOpt.precomputedPolys = &precomputedOrientPolys;
+      }
       // Grid-rule splitting repairs text lines that a downscaled detection merged across
       // a column rule. Extreme-aspect images are now detected on bands at ~0.85 scale, so
       // their lines are already clean; splitting them only fragments the text and hurts
@@ -2095,7 +2114,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     }
   };
 
-  const bool strongWired = hasStrongWiredGrid(bgr);
+  // Lazy CV wired-grid check: only computed if tableCls == "wireless_table" or if
+  // Layer 3 needs it after tblThread.join(), keeping full-res morphology off the
+  // pre-branch critical path and skipping it altogether on wired tables.
+  int strongWiredCache = -1;
+  auto isStrongWired = [&]() -> bool {
+    if (strongWiredCache < 0) strongWiredCache = hasStrongWiredGrid(bgr) ? 1 : 0;
+    return strongWiredCache != 0;
+  };
 
   // Table branch: classification, then structure + cell detection for that type.
   auto runTableBranch = [&](const std::function<void(int, const std::wstring&)>& tblReport) {
@@ -2107,7 +2133,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     {
       StageTimer rt("run_cls");
       tableCls = cls->classify(bgr);
-      if (tableCls == "wireless_table" && strongWired) {
+      if (tableCls == "wireless_table" && isStrongWired()) {
         tableCls = "wired_table";
       }
     }
@@ -2149,6 +2175,13 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   };
 
   if (parallelBranches) {
+    // Preload RecModel before spawning tblThread so load_rec (~150 ms) does not stall
+    // on Engine's createMutex behind load_cls / load_struct / load_cell.
+    if (!ocr)
+      ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                          engineOpts.rec, hwProfile.recWorkers,
+                                          hwProfile.detHighResLimit, effRefine);
+    ocr->preloadRec();
     // Each branch reports its own 0..100 completion; the shared bar advances by the
     // weighted sum (OCR 58%, table 32%, read+assemble the rest) and never goes back.
     std::atomic<int> ocrLocal{0}, tblLocal{0};
@@ -2454,15 +2487,18 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     }
     const bool ocrWellMatched =
         ocrBoxes.empty() || matchedOcr >= (int)(ocrBoxes.size() * 0.80);
-    const bool wiredMultilineProtected = strongWired && outerRows >= 3 && ocrWellMatched;
     const bool severeDrop =
         outerRows < (int)(ocrRows * 0.85) ||
         (ocrBoxes.size() >= 8 && matchedOcr < (int)(ocrBoxes.size() * 0.80));
     const bool droppedFullRow =
         outerRows >= 3 && outerRows < ocrRows && (nonEmptyOcrCount - matchedOcr) >= 4;
     const bool colsCrushed =
-        !strongWired && nonEmptyOcrCount >= 12 && outerRows >= 3 &&
-        (nonEmptyOcrCount - outerNonEmptyCells) >= std::max(5, outerRows / 2);
+        nonEmptyOcrCount >= 12 && outerRows >= 3 &&
+        (nonEmptyOcrCount - outerNonEmptyCells) >= std::max(5, outerRows / 2) &&
+        !isStrongWired();
+    const bool wiredMultilineProtected =
+        (severeDrop || droppedFullRow || colsCrushed) && outerRows >= 3 && ocrWellMatched &&
+        isStrongWired();
     if (!improved && (severeDrop || droppedFullRow || colsCrushed) && !wiredMultilineProtected) {
       const bool useCrushedGutter = colsCrushed && !severeDrop && !droppedFullRow;
       TableResult wirelessRebuilt;
