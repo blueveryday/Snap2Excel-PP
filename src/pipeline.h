@@ -323,9 +323,13 @@ class OcrPipeline {
     std::vector<Item> order;
     order.reserve(polys.size());
     std::vector<cv::Mat> crops(polys.size());
+    std::vector<char> cropRotated(polys.size(), 0);
     for (int i = 0; i < (int)polys.size(); ++i) {
-      crops[(size_t)i] = runOpt.isPdfPage ? cropByQuadPdf(bgr, polys[(size_t)i], medianBoxHeight)
-                                          : cropByQuad(bgr, polys[(size_t)i], medianBoxHeight);
+      bool rotated = false;
+      crops[(size_t)i] = runOpt.isPdfPage
+                             ? cropByQuadPdf(bgr, polys[(size_t)i], medianBoxHeight, &rotated)
+                             : cropByQuad(bgr, polys[(size_t)i], medianBoxHeight, &rotated);
+      cropRotated[(size_t)i] = rotated ? 1 : 0;
       if (runOpt.isPdfPage && isBlankCrop(crops[(size_t)i])) continue;
       double ratio = (double)crops[(size_t)i].cols / (double)std::max(1, crops[(size_t)i].rows);
       order.push_back({i, ratio});
@@ -369,6 +373,32 @@ class OcrPipeline {
         return {};
       }
       for (int k = 0; k < total; ++k) results[order[k].idx] = std::move(ordered[(size_t)k]);
+
+      // Model-guided vertical crop orientation: cropByQuad rotates tall boxes 90 deg CCW
+      // by convention, which turns 90 deg CW headers upside down. When a rotated crop
+      // scores low (or empty), test the opposite 90 deg rotation (180 deg flip of the
+      // already-rotated crop) and let the recognition model's CTC confidence pick.
+      std::vector<int> rotRetryIdx;
+      std::vector<cv::Mat> rotRetryCrops;
+      for (int i = 0; i < (int)polys.size(); ++i) {
+        if (!cropRotated[(size_t)i] || crops[(size_t)i].empty()) continue;
+        if (!results[(size_t)i].text.empty() && results[(size_t)i].score >= 0.85) continue;
+        cv::Mat flipped;
+        cv::rotate(crops[(size_t)i], flipped, cv::ROTATE_180);
+        rotRetryIdx.push_back(i);
+        rotRetryCrops.push_back(std::move(flipped));
+      }
+      if (!rotRetryCrops.empty()) {
+        std::vector<RecModel::Result> alt = rec_->recognizeMany(rotRetryCrops, cancel);
+        if (alt.size() == rotRetryIdx.size()) {
+          for (size_t k = 0; k < rotRetryIdx.size(); ++k) {
+            const int idx = rotRetryIdx[k];
+            if (!alt[k].text.empty() && alt[k].score > results[(size_t)idx].score + 0.02) {
+              results[(size_t)idx] = std::move(alt[k]);
+            }
+          }
+        }
+      }
 
       // Selective high-fidelity refinement for low-confidence crops.
       // Runs on rasterized PDF pages, when --enhance-refine is opted in, OR automatically

@@ -415,7 +415,8 @@ class DetModel {
 // whose height is comparable to one normal text line are protected from false 90-deg
 // vertical-text rotation.
 inline cv::Mat cropByQuad(const cv::Mat& img, const std::vector<cv::Point>& pts,
-                          double medianBoxHeight = 0.0) {
+                          double medianBoxHeight = 0.0, bool* wasRotated = nullptr) {
+  if (wasRotated) *wasRotated = false;
   cv::RotatedRect rrect = cv::minAreaRect(pts);
   cv::Mat bpMat;
   cv::boxPoints(rrect, bpMat);
@@ -445,13 +446,16 @@ inline cv::Mat cropByQuad(const cv::Mat& img, const std::vector<cv::Point>& pts,
     cv::Mat rot;
     cv::rotate(dst, rot, cv::ROTATE_90_COUNTERCLOCKWISE);  // np.rot90
     dst = rot;
+    if (wasRotated) *wasRotated = true;
   }
   return dst;
 }
 
 // Axis-aligned padded crop with independent horizontal/vertical padding.
 inline cv::Mat cropByQuadPaddedXY(const cv::Mat& img, const std::vector<cv::Point>& pts,
-                                  int padX, int padY, double medianBoxHeight = 0.0) {
+                                  int padX, int padY, double medianBoxHeight = 0.0,
+                                  bool* wasRotated = nullptr) {
+  if (wasRotated) *wasRotated = false;
   if (pts.empty() || img.empty()) return {};
   int x1 = pts[0].x, x2 = pts[0].x, y1 = pts[0].y, y2 = pts[0].y;
   for (const auto& p : pts) {
@@ -472,6 +476,7 @@ inline cv::Mat cropByQuadPaddedXY(const cv::Mat& img, const std::vector<cv::Poin
     cv::Mat rot;
     cv::rotate(dst, rot, cv::ROTATE_90_COUNTERCLOCKWISE);
     dst = rot;
+    if (wasRotated) *wasRotated = true;
   }
   return dst;
 }
@@ -487,7 +492,7 @@ inline cv::Mat cropByQuadPadded(const cv::Mat& img, const std::vector<cv::Point>
 // of running warpPerspective (which introduces bicubic ringing and can clip edge glyphs
 // such as 'C' -> 'E' or leading '-'). Rotated quads fall back to cropByQuad.
 inline cv::Mat cropByQuadPdf(const cv::Mat& img, const std::vector<cv::Point>& pts,
-                             double medianBoxHeight = 0.0) {
+                             double medianBoxHeight = 0.0, bool* wasRotated = nullptr) {
   if (pts.size() == 4 && !img.empty()) {
     int x1 = pts[0].x, x2 = pts[0].x, y1 = pts[0].y, y2 = pts[0].y;
     for (const auto& p : pts) {
@@ -510,11 +515,11 @@ inline cv::Mat cropByQuadPdf(const cv::Mat& img, const std::vector<cv::Point>& p
       if (polyArea >= boxArea * 0.90) {
         const int padX = std::clamp(boxH / 10, 1, 3);
         const int padY = 1;
-        return cropByQuadPaddedXY(img, pts, padX, padY, medianBoxHeight);
+        return cropByQuadPaddedXY(img, pts, padX, padY, medianBoxHeight, wasRotated);
       }
     }
   }
-  return cropByQuad(img, pts, medianBoxHeight);
+  return cropByQuad(img, pts, medianBoxHeight, wasRotated);
 }
 
 class RecModel {

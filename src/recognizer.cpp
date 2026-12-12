@@ -2026,11 +2026,6 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
 
   TableResult result;
 
-  if (vlmEngine) {
-    vlmEngine->release();
-    vlmEngine.reset();
-  }
-
   // The OCR branch (det+rec) and the table branch (cls -> struct -> cell) only read
   // `bgr`, so they can run concurrently when both core count and available RAM allow.
   const bool parallelBranches =
@@ -2251,24 +2246,32 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
     int outerDenseRows = 0;
     const bool allowRowReduction = isOverSegmented(result.grid, &outerDenseRows);
     // Model-first quality gate: in RawModel mode skip CV grid replacement completely;
-    // in Auto mode only let OpenCV wired_grid replace the neural (SLANet+RT-DETR) result
+    // otherwise only let OpenCV wired_grid replace the neural (SLANet+RT-DETR) result
     // when the neural output shows concrete structural degradation (collapsed rows/cols,
-    // severe over-segmentation, or significant dropped OCR boxes). Manual mode preserves
-    // the original path for bit-for-bit Golden Test parity.
-    bool allowCvGridOverride = true;
-    if (dirs.enhance.mode == PreprocessMode::RawModel) {
-      allowCvGridOverride = false;
-    } else if (dirs.enhance.mode == PreprocessMode::Auto) {
+    // crushed columns, severe over-segmentation, or significant dropped OCR boxes).
+    // Healthy neural grids are preserved instead of being shattered by aggressive CV lines.
+    bool allowCvGridOverride = false;
+    if (dirs.enhance.mode != PreprocessMode::RawModel) {
       int nonEmptyOcr = 0;
       for (const auto& b : ocrBoxes) {
         if (!b.text.empty()) ++nonEmptyOcr;
+      }
+      int outerNonEmptyCells = 0;
+      for (const auto& row : result.grid) {
+        for (const auto& cellText : row) {
+          if (!cellText.empty()) ++outerNonEmptyCells;
+        }
       }
       const double ocrCoverage =
           nonEmptyOcr > 0 ? (double)matchedOcr / (double)nonEmptyOcr : 1.0;
       const bool rowsCollapsed = outerRows < (int)(ocrRows * 0.85);
       const bool colsCollapsed = outerCols <= 1 && ocrRows >= 6;
+      const bool colsCrushedNeural =
+          nonEmptyOcr >= 12 && outerNonEmptyCells > 0 &&
+          nonEmptyOcr > (int)(outerNonEmptyCells * 1.25);
       const bool lowOcrCoverage = nonEmptyOcr >= 8 && ocrCoverage < 0.88;
-      allowCvGridOverride = rowsCollapsed || colsCollapsed || allowRowReduction || lowOcrCoverage;
+      allowCvGridOverride =
+          rowsCollapsed || colsCollapsed || colsCrushedNeural || allowRowReduction || lowOcrCoverage;
       if (!allowCvGridOverride) {
         TR_LOG_INFO("pipeline",
                     "model_first: keep neural grid (rows=%d/%d cols=%d ocr_cov=%.2f), skip CV override",
@@ -2534,6 +2537,59 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
             (int)(wired_detail::textCharCount(result.grid) * 0.90);
         if (recoveredCols >= 2 && (groupedRows || selfUnderSegmented) && keepsText) {
           result = std::move(recovered);
+        }
+      }
+    }
+  }
+  // Model-guided low-confidence escalation: when the lightweight CTC recognizer itself
+  // signals severe degradation (heavy blur, noise, or illegible handwriting) and a local
+  // MinerU2.5-Pro VLM is already installed, escalate to the 1.2B VLM for stronger
+  // multimodal generalization. Clean digital tables (mean score ~0.97+) never trigger.
+  if (!dirs.useCloudOcr && !isPdfPage && !ocrBoxes.empty()) {
+    int nonEmptyRec = 0, lowConfRec = 0;
+    double scoreSum = 0.0;
+    for (const auto& b : ocrBoxes) {
+      if (b.text.empty()) continue;
+      ++nonEmptyRec;
+      scoreSum += b.score;
+      if (b.score < 0.85) ++lowConfRec;
+    }
+    const double meanRecScore = nonEmptyRec > 0 ? (scoreSum / (double)nonEmptyRec) : 1.0;
+    const double lowConfRatio = nonEmptyRec > 0 ? ((double)lowConfRec / (double)nonEmptyRec) : 0.0;
+    const bool severeRecDegradation =
+        nonEmptyRec >= 8 && (meanRecScore < 0.84 || (lowConfRec >= 6 && lowConfRatio >= 0.35));
+    if (severeRecDegradation) {
+      VlmOptions vlmOpts = dirs.vlm;
+      std::string vlmErr;
+      if (mineru::resolveVlmModelFiles(dirs.modelsRoot, vlmOpts, vlmErr) &&
+          mineru::checkVlmRuntime(dirs.modelsRoot, vlmOpts, vlmErr)) {
+        TR_LOG_INFO("recognizer",
+                    "vlm_escalation: mean_rec=%.3f low_conf=%d/%d (%.2f) -> MinerU2.5-Pro VLM",
+                    meanRecScore, lowConfRec, nonEmptyRec, lowConfRatio);
+        report(96, L"检测到低质/模糊图像，启用 VLM 模型增强识别…");
+        const int cpuThreads = std::max(1, hwProfile.perfCores);
+        try {
+          std::vector<TableResult> vlmTables;
+          if (reuseModels) {
+            if (!vlmEngine) {
+              vlmEngine = std::make_unique<mineru::VlmEngine>(vlmOpts, dirs.modelsRoot, cpuThreads);
+            }
+            vlmTables = vlmEngine->recognizeTables(orientedIn, false, result.tableCls, nullptr, cancel);
+          } else {
+            mineru::VlmEngine localVlm(vlmOpts, dirs.modelsRoot, cpuThreads);
+            vlmTables = localVlm.recognizeTables(orientedIn, false, result.tableCls, nullptr, cancel);
+          }
+          if (!vlmTables.empty() && !vlmTables[0].grid.empty()) {
+            const int curChars = wired_detail::textCharCount(result.grid);
+            const int vlmChars = wired_detail::textCharCount(vlmTables[0].grid);
+            if (vlmChars >= (int)(curChars * 0.70)) {
+              result = std::move(vlmTables[0]);
+            }
+          }
+        } catch (const Cancelled&) {
+          throw;
+        } catch (const std::exception& e) {
+          TR_LOG_WARN("recognizer", "vlm_escalation failed, keeping Paddle result: %s", e.what());
         }
       }
     }

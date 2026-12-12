@@ -1265,13 +1265,25 @@ struct VlmEngine::Impl {
     const int basePort = 18080 + static_cast<int>(GetCurrentProcessId() % 1000);
     const int port = basePort + (useGpu ? 0 : 1000);
 
+    auto toFullWinPath = [](const std::string& p) -> std::wstring {
+      const std::wstring w = widenUtf8(p);
+      DWORD need = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
+      if (need == 0) return w;
+      std::wstring out(need, L'\0');
+      DWORD len = GetFullPathNameW(w.c_str(), need, out.data(), nullptr);
+      if (len == 0 || len >= need) return w;
+      out.resize(len);
+      return out;
+    };
+
     std::wstring cmd = quoteWinArg(widenUtf8(serverExe));
-    cmd += L" -m " + quoteWinArg(widenUtf8(opts.modelPath));
-    cmd += L" --mmproj " + quoteWinArg(widenUtf8(opts.mmprojPath));
+    cmd += L" -m " + quoteWinArg(toFullWinPath(opts.modelPath));
+    cmd += L" --mmproj " + quoteWinArg(toFullWinPath(opts.mmprojPath));
     cmd += L" --host 127.0.0.1 --port " + std::to_wstring(port);
     cmd += L" -c " + std::to_wstring(std::max(2048, opts.nCtx));
     cmd += L" -t " + std::to_wstring(effectiveThreads());
     cmd += L" -ngl " + std::to_wstring(effectiveGpuLayers(useGpu));
+    cmd += L" --special";
     if (!useGpu) cmd += L" --no-mmproj-offload";
 
     STARTUPINFOW si{};
@@ -1397,6 +1409,7 @@ struct VlmEngine::Impl {
     cmd += L" -n " + std::to_wstring(std::max(64, opts.maxNewTokens));
     cmd += L" -t " + std::to_wstring(effectiveThreads());
     cmd += L" -ngl " + std::to_wstring(effectiveGpuLayers(useGpu));
+    cmd += L" --special";
     if (!useGpu) cmd += L" --no-mmproj-offload";
     cmd += L" --temp 0 --top-k 1 --top-p 0.01 --no-display-prompt";
     if (isTable) cmd += L" --presence-penalty 1.0 --frequency-penalty 0.005";
@@ -1546,8 +1559,18 @@ struct VlmEngine::Impl {
     }
 
 #ifdef SNAP2EXCEL_ENABLE_LLAMA
+#ifdef _WIN32
+    // Paddle Inference loads Intel's libiomp5md.dll; loading in-process llama.dll
+    // (LLVM libomp.dll) in the same process aborts with OMP Error #15. Route through
+    // the isolated llama-server.exe / llama-mtmd-cli.exe child process instead.
+    if (GetModuleHandleW(L"libiomp5md.dll") == nullptr) {
+      return inferNative(bgr, userPrompt, isTable, progress, cancel);
+    }
+#else
     return inferNative(bgr, userPrompt, isTable, progress, cancel);
-#elif defined(_WIN32)
+#endif
+#endif
+#ifdef _WIN32
     const std::string serverExe = findExecutable("llama-server.exe", opts.llamaBinDir, modelsRoot);
     if (!serverExe.empty()) {
       return inferManagedServer(serverExe, bgr, userPrompt, isTable, progress, cancel);
