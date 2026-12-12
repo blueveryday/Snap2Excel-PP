@@ -224,10 +224,13 @@ class OcrPipeline {
 
   void setRefine(bool refine) { refine_ = refine; }
 
-  // True for images so tall that DB detection must run on horizontal bands (see
+  // True for images so tall/wide that DB detection must run on overlapping bands (see
   // detectTextPolys). Callers also use this to enable rule-based table recovery.
   static bool isExtremeTall(int rows, int cols) {
-    return rows >= 3000 && (double)rows >= 3.0 * (double)cols;
+    return rows >= 2200 && (double)rows >= 1.7 * (double)cols;
+  }
+  static bool isExtremeWide(int rows, int cols) {
+    return cols >= 1800 && (double)cols >= 2.5 * (double)rows;
   }
 
   struct RunOptions {
@@ -504,14 +507,93 @@ class OcrPipeline {
   // disappears before detection. For such images detection runs on full-width bands;
   // each band's long side stays near the image width (0.8-0.9 scale), and the polygons
   // are translated back to full-image coordinates so every downstream stage is unchanged.
-  static constexpr int kDetTileCoreHeight = 1024;  // rows owned by one band
-  static constexpr int kDetTilePad = 256;          // context above/below the core
+  static constexpr int kDetTileCoreHeight = 1024;  // rows owned by one horizontal band
+  static constexpr int kDetTileCoreWidth = 1024;   // cols owned by one vertical band
+  static constexpr int kDetTilePad = 256;          // context on each side of the core
 
   // Returns DB polygons in full-image coordinates. `refinePolys` runs on the image the
   // polygons were detected on, before the band offset is added.
   std::vector<std::vector<cv::Point>> detectTextPolys(
       const cv::Mat& bgr, const std::atomic<bool>* cancel,
       const PolyRefiner& refinePolys, std::vector<double>* scores) {
+    if (isExtremeWide(bgr.rows, bgr.cols)) {
+      const int W = bgr.cols;
+      struct TilePoly {
+        std::vector<cv::Point> poly;
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        bool seamClipped = false;
+      };
+      std::vector<TilePoly> kept;
+      for (int coreLeft = 0; coreLeft < W;) {
+        if (cancel && cancel->load()) return {};
+        int coreRight = std::min(W, coreLeft + kDetTileCoreWidth);
+        if (W - coreRight < 384) coreRight = W;
+        const int bandLeft = std::max(0, coreLeft - kDetTilePad);
+        const int bandRight = std::min(W, coreRight + kDetTilePad);
+        const int bandW = bandRight - bandLeft;
+        const cv::Mat band = bgr.colRange(bandLeft, bandRight);
+        std::vector<double> bandScores;
+        std::vector<std::vector<cv::Point>> bp = det_->run(band, &bandScores);
+        for (auto& poly : bp) {
+          if (poly.empty()) continue;
+          int xMin = poly[0].x, xMax = poly[0].x, yMin = poly[0].y, yMax = poly[0].y;
+          for (const auto& p : poly) {
+            xMin = std::min(xMin, p.x);
+            xMax = std::max(xMax, p.x);
+            yMin = std::min(yMin, p.y);
+            yMax = std::max(yMax, p.y);
+          }
+          const bool touchesLeft = (bandLeft > 0 && xMin <= 6);
+          const bool touchesRight = (bandRight < W && xMax >= bandW - 6);
+          const bool seam = touchesLeft || touchesRight;
+          const double cx = (double)bandLeft + (xMin + xMax) * 0.5;
+          if (!seam && (cx < (double)coreLeft || cx >= (double)coreRight)) continue;
+          for (auto& p : poly) p.x += bandLeft;
+          kept.push_back({std::move(poly), bandLeft + xMin, yMin, bandLeft + xMax, yMax, seam});
+        }
+        coreLeft = coreRight;
+      }
+      // Fuse seam-clipped fragments (e.g. a full-width title crossing tile boundaries)
+      // and absorb pad-edge clipped duplicates back into their unclipped neighbour box.
+      std::vector<char> removed(kept.size(), 0);
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (size_t i = 0; i < kept.size(); ++i) {
+          if (removed[i]) continue;
+          for (size_t j = i + 1; j < kept.size(); ++j) {
+            if (removed[j]) continue;
+            if (!kept[i].seamClipped && !kept[j].seamClipped) continue;
+            const int iy1 = std::max(kept[i].y1, kept[j].y1);
+            const int iy2 = std::min(kept[i].y2, kept[j].y2);
+            const int uy1 = std::min(kept[i].y1, kept[j].y1);
+            const int uy2 = std::max(kept[i].y2, kept[j].y2);
+            if (iy2 <= iy1 || uy2 <= uy1) continue;
+            const double vIou = (double)(iy2 - iy1) / (double)(uy2 - uy1);
+            if (vIou < 0.55) continue;
+            const int ox = std::min(kept[i].x2, kept[j].x2) - std::max(kept[i].x1, kept[j].x1);
+            if (ox < 4) continue;
+            kept[i].x1 = std::min(kept[i].x1, kept[j].x1);
+            kept[i].x2 = std::max(kept[i].x2, kept[j].x2);
+            kept[i].y1 = uy1;
+            kept[i].y2 = uy2;
+            kept[i].poly = {cv::Point(kept[i].x1, kept[i].y1), cv::Point(kept[i].x2, kept[i].y1),
+                            cv::Point(kept[i].x2, kept[i].y2), cv::Point(kept[i].x1, kept[i].y2)};
+            kept[i].seamClipped = kept[i].seamClipped || kept[j].seamClipped;
+            removed[j] = 1;
+            changed = true;
+          }
+        }
+      }
+      std::vector<std::vector<cv::Point>> out;
+      out.reserve(kept.size());
+      for (size_t i = 0; i < kept.size(); ++i) {
+        if (!removed[i]) out.push_back(std::move(kept[i].poly));
+      }
+      if (refinePolys) out = refinePolys(bgr, out);
+      return out;
+    }
+
     if (!isExtremeTall(bgr.rows, bgr.cols)) {
       std::vector<std::vector<cv::Point>> out = det_->run(bgr, scores);
       if (cancel && cancel->load()) return {};

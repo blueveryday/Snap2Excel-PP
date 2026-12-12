@@ -204,6 +204,35 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
   const int hLen = std::clamp(w / 40, 15, 45);
   const int vLen = std::clamp(h / 40, 15, 45);
 
+  // Preserve sharp horizontal luminance step boundaries (e.g. dark/colored header bands
+  // meeting white rows) that adaptiveThreshold turns into >= 7-px blobs and the thick
+  // filter drops. Use separate signed steps and a wide kernel (>= w/5) so text strokes
+  // and narrow UI elements never trigger.
+  auto addStepEdges = [&](cv::Mat* hm) {
+    constexpr int kStepThresh = 38;
+    if (h < 3 || w < 40) return;
+    const int stepLen = std::max(hLen * 3, w / 5);
+    cv::Mat hPos = cv::Mat::zeros(h, w, CV_8UC1);
+    cv::Mat hNeg = cv::Mat::zeros(h, w, CV_8UC1);
+    for (int y = 1; y + 1 < h; ++y) {
+      const uchar* up = gray.ptr<uchar>(y - 1);
+      const uchar* dn = gray.ptr<uchar>(y + 1);
+      uchar* pDst = hPos.ptr<uchar>(y);
+      uchar* nDst = hNeg.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        const int diff = (int)dn[x] - (int)up[x];
+        if (diff >= kStepThresh) pDst[x] = 255;
+        else if (diff <= -kStepThresh) nDst[x] = 255;
+      }
+    }
+    cv::Mat kH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(stepLen, 1));
+    cv::Mat pOpen, nOpen;
+    cv::morphologyEx(hPos, pOpen, cv::MORPH_OPEN, kH);
+    cv::morphologyEx(hNeg, nOpen, cv::MORPH_OPEN, kH);
+    cv::bitwise_or(*hm, pOpen, *hm);
+    cv::bitwise_or(*hm, nOpen, *hm);
+  };
+
   if (tier == MaskTier::Standard) {
     if (profileOut) *profileOut = GridContrastProfile{};
     cv::Mat neutral(h, w, CV_8UC1);
@@ -273,6 +302,7 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
     cv::bitwise_and(*vMask, inv, *vMask);
 
     // Bridge one- or two-pixel rendering gaps and text crossings.
+    addStepEdges(hMask);
     cv::dilate(*hMask, thick, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
     cv::erode(thick, *hMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
     cv::dilate(*vMask, thick, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
@@ -422,6 +452,7 @@ inline void extractGridLineMasksAdaptive(const cv::Mat& bgr, cv::Mat* hMask, cv:
     cv::bitwise_and(*vMask, inv, *vMask);
   }
 
+  addStepEdges(hMask);
   cv::dilate(*hMask, tmp, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
   cv::erode(tmp, *hMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 1)));
   cv::dilate(*vMask, tmp, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 5)));
@@ -838,10 +869,12 @@ inline int textCharCount(const std::vector<std::vector<std::string>>& grid) {
 // Boxes straddling a rule are recovered by their centre point, which keeps a single
 // character that is slightly wider than its cell from being dropped. Multiple boxes
 // in one cell are ordered top-to-bottom, left-to-right and joined with a space.
-inline void populateAndBuildHtml(const std::vector<CellRegion>& regions,
-                                 const std::vector<OcrBox>& ocrBoxes,
-                                 const std::vector<int>& xs, const std::vector<int>& ys,
-                                 TableResult* out, int* matchedCount) {
+inline void populateAndBuildHtml(
+    const std::vector<CellRegion>& regions, const std::vector<OcrBox>& ocrBoxes,
+    const std::vector<int>& xs, const std::vector<int>& ys, TableResult* out, int* matchedCount,
+    const cv::Mat* bgr = nullptr,
+    const std::function<std::vector<std::string>(const std::vector<cv::Mat>&)>& recBatch =
+        nullptr) {
   const int R = (int)ys.size() - 1, C = (int)xs.size() - 1;
   std::vector<std::vector<int>> members(regions.size());
   std::vector<char> claimed(ocrBoxes.size(), 0);
@@ -869,6 +902,99 @@ inline void populateAndBuildHtml(const std::vector<CellRegion>& regions,
     if (best >= 0 && bestCov > 0.7) {
       members[(size_t)best].push_back((int)b);
       claimed[b] = 1;
+    }
+  }
+
+  // Re-recognize cells spanned by a merged horizontal OCR box (e.g. a dense or dark header
+  // where whole-image DB merged adjacent columns into one polygon) at native resolution.
+  std::vector<std::string> cropText(regions.size());
+  int reRecMatchedBoxes = 0;
+  if (bgr && !bgr->empty() && recBatch) {
+    struct StraddleCand {
+      size_t boxIdx = 0;
+      std::vector<size_t> hitRegions;
+    };
+    std::vector<StraddleCand> cands;
+    std::vector<char> needCrop(regions.size(), 0);
+    for (size_t b = 0; b < ocrBoxes.size(); ++b) {
+      if (claimed[b] || ocrBoxes[b].text.empty()) continue;
+      const double bx1 = ocrBoxes[b].rect.x1, by1 = ocrBoxes[b].rect.y1;
+      const double bx2 = ocrBoxes[b].rect.x2, by2 = ocrBoxes[b].rect.y2;
+      const double bw = bx2 - bx1, bh = by2 - by1;
+      if (bw < 16.0 || bh < 4.0) continue;
+      std::vector<size_t> hits;
+      int minC = C, maxC = -1;
+      for (size_t i = 0; i < rects.size(); ++i) {
+        const double rw = rects[i].x2 - rects[i].x1;
+        const double rh = rects[i].y2 - rects[i].y1;
+        const double iv = std::min(by2, rects[i].y2) - std::max(by1, rects[i].y1);
+        if (iv < 0.45 * std::min(bh, rh)) continue;
+        const double ih = std::min(bx2, rects[i].x2) - std::max(bx1, rects[i].x1);
+        const double minIh = std::max(6.0, std::min(0.25 * rw, 0.25 * bw));
+        if (ih < minIh) continue;
+        hits.push_back(i);
+        minC = std::min(minC, regions[i].c0);
+        maxC = std::max(maxC, regions[i].c0);
+      }
+      if (hits.size() >= 3 && maxC - minC >= 2) {
+        for (size_t i : hits) {
+          if (members[i].empty()) needCrop[i] = 1;
+        }
+        cands.push_back({b, std::move(hits)});
+      }
+    }
+    std::vector<cv::Mat> crops;
+    std::vector<size_t> cropOwners;
+    for (size_t i = 0; i < regions.size(); ++i) {
+      if (!needCrop[i]) continue;
+      const CellRegion& reg = regions[i];
+      const int padX = std::min(2, std::max(0, (xs[(size_t)reg.c1 + 1] - xs[(size_t)reg.c0]) / 10));
+      const int padY = std::min(2, std::max(0, (ys[(size_t)reg.r1 + 1] - ys[(size_t)reg.r0]) / 10));
+      const int x1 = std::clamp(xs[(size_t)reg.c0] + padX, 0, bgr->cols);
+      const int x2 = std::clamp(xs[(size_t)reg.c1 + 1] - padX, 0, bgr->cols);
+      const int y1 = std::clamp(ys[(size_t)reg.r0] + padY, 0, bgr->rows);
+      const int y2 = std::clamp(ys[(size_t)reg.r1 + 1] - padY, 0, bgr->rows);
+      if (x2 - x1 < 4 || y2 - y1 < 4) continue;
+      crops.push_back((*bgr)(cv::Rect(x1, y1, x2 - x1, y2 - y1)).clone());
+      cropOwners.push_back(i);
+    }
+    if (!crops.empty()) {
+      const std::vector<std::string> texts = recBatch(crops);
+      if (texts.size() == crops.size()) {
+        for (size_t k = 0; k < crops.size(); ++k) {
+          if (!texts[k].empty()) cropText[cropOwners[k]] = texts[k];
+        }
+      }
+    }
+    auto countNonSpace = [](const std::string& s) -> int {
+      int n = 0;
+      for (char ch : s)
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') ++n;
+      return n;
+    };
+    for (const auto& cand : cands) {
+      int recoveredCells = 0;
+      int recoveredChars = 0;
+      for (size_t i : cand.hitRegions) {
+        if (!members[i].empty()) {
+          ++recoveredCells;
+          for (int b : members[i]) recoveredChars += countNonSpace(ocrBoxes[(size_t)b].text);
+        } else if (!cropText[i].empty()) {
+          ++recoveredCells;
+          recoveredChars += countNonSpace(cropText[i]);
+        }
+      }
+      const int origChars = countNonSpace(ocrBoxes[cand.boxIdx].text);
+      if (recoveredCells >= 3 && recoveredChars * 4 >= origChars * 3) {
+        claimed[cand.boxIdx] = 1;
+        ++reRecMatchedBoxes;
+      } else {
+        // Did not cleanly split without losing text: clear tentative cropText on
+        // exclusively-owned hits so Pass 2 falls back to the original OCR box text.
+        for (size_t i : cand.hitRegions) {
+          if (members[i].empty()) cropText[i].clear();
+        }
+      }
     }
   }
   for (size_t b = 0; b < ocrBoxes.size(); ++b) {
@@ -911,10 +1037,13 @@ inline void populateAndBuildHtml(const std::vector<CellRegion>& regions,
       }
   }
 
-  int matched = 0;
+  int matched = reRecMatchedBoxes;
   for (size_t i = 0; i < regions.size(); ++i) {
-    if (members[i].empty()) continue;
     const CellRegion& reg = regions[i];
+    if (members[i].empty()) {
+      if (!cropText[i].empty()) out->grid[(size_t)reg.r0][(size_t)reg.c0] = cropText[i];
+      continue;
+    }
     std::vector<double> heights;
     for (int b : members[i]) heights.push_back(ocrBoxes[(size_t)b].rect.y2 - ocrBoxes[(size_t)b].rect.y1);
     const double lineTol = std::max(2.0, medianOr(heights, 8.0) * 0.5);
@@ -972,7 +1101,9 @@ inline bool reconstructWiredTableFromGridLines(
     int ocrRows, int outerMatchedOcrCount, int outerChars, TableResult* out,
     bool colorRules = false, const WiredGridConfig& cfg = {},
     GridSensitivity sensitivity = GridSensitivity::Auto, bool allowRowReduction = false,
-    int outerDenseRows = 0) {
+    int outerDenseRows = 0,
+    const std::function<std::vector<std::string>(const std::vector<cv::Mat>&)>& recBatch =
+        nullptr) {
   if (bgr.empty() || bgr.type() != CV_8UC3) return false;
 
   cv::Mat gray;
@@ -1019,7 +1150,7 @@ inline bool reconstructWiredTableFromGridLines(
 
     TableResult res;
     int matched = 0;
-    wired_detail::populateAndBuildHtml(regions, ocrBoxes, xs, ys, &res, &matched);
+    wired_detail::populateAndBuildHtml(regions, ocrBoxes, xs, ys, &res, &matched, &bgr, recBatch);
     if (res.grid.empty()) return false;
 
     const int newChars = wired_detail::textCharCount(res.grid);

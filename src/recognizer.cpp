@@ -2275,11 +2275,25 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                     outerRows, ocrRows, outerCols, ocrCoverage);
       }
     }
+    auto lazyRecBatch = [&](const std::vector<cv::Mat>& crops) -> std::vector<std::string> {
+      if (crops.empty()) return {};
+      if (!ocr)
+        ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels, engineOpts.det,
+                                            engineOpts.rec, hwProfile.recWorkers,
+                                            hwProfile.detHighResLimit, effRefine);
+      else
+        ocr->setRefine(effRefine);
+      const auto recRes = ocr->recognizeCrops(crops, cancel);
+      std::vector<std::string> texts;
+      texts.reserve(recRes.size());
+      for (const auto& r : recRes) texts.push_back(r.first);
+      return texts;
+    };
     if (!improved && allowCvGridOverride &&
         reconstructWiredTableFromGridLines(bgr, ocrBoxes, outerRows, outerCols, ocrRows,
                                            matchedOcr, outerChars, &rebuilt,
                                            effColorRules, {}, effGridSens,
-                                           allowRowReduction, outerDenseRows)) {
+                                           allowRowReduction, outerDenseRows, lazyRecBatch)) {
       result = std::move(rebuilt);
       improved = true;
     } else if (result.tableCls == "wired_table" &&
