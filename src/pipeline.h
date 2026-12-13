@@ -529,40 +529,62 @@ class OcrPipeline {
 
       // Optional two-tier high-accuracy recognition escalation: when a stronger rec model
       // (e.g. PP-OCRv6_medium_rec or PP-OCRv5_server_rec) is configured, re-recognize only
-      // crops still scoring below 0.90 so clean cells pay zero cost while difficult English
-      // numerals, small compressed text, or complex glyphs get server-grade accuracy.
+      // genuinely low-confidence crops (< 0.85) using padded + enhanced crops when small/degraded
+      // so highAccRec never overwrites an enhanced small-rec result with a raw tiny-crop read.
       if (!highAccRecDir_.empty() && highAccRecDir_ != recDir_ && total > 0) {
         std::vector<int> escIdx;
         for (int i = 0; i < (int)polys.size(); ++i) {
-          if (results[(size_t)i].text.empty() || results[(size_t)i].score >= 0.90) continue;
+          if (results[(size_t)i].text.empty() || results[(size_t)i].score >= 0.85) continue;
           if (!crops[(size_t)i].empty()) escIdx.push_back(i);
         }
         if (!escIdx.empty()) {
-          // Prioritize lowest-confidence crops and cap at 64 to keep latency bounded.
+          // Prioritize lowest-confidence crops and cap at 32 to keep CPU latency bounded.
           std::sort(escIdx.begin(), escIdx.end(), [&](int a, int b) {
             return results[(size_t)a].score < results[(size_t)b].score;
           });
-          if (escIdx.size() > 64) escIdx.resize(64);
+          if (escIdx.size() > 32) escIdx.resize(32);
           std::vector<cv::Mat> escCrops;
           escCrops.reserve(escIdx.size());
-          for (int idx : escIdx) escCrops.push_back(crops[(size_t)idx]);
+          bool needsEnhanced = doRefine;
+          for (int idx : escIdx) {
+            if (crops[(size_t)idx].rows < 32) needsEnhanced = true;
+            if (doRefine || crops[(size_t)idx].rows < 32) {
+              int yMin = polys[(size_t)idx][0].y, yMax = yMin;
+              for (const auto& p : polys[(size_t)idx]) {
+                yMin = std::min(yMin, p.y);
+                yMax = std::max(yMax, p.y);
+              }
+              const int bh = std::max(1, yMax - yMin);
+              const int padX = std::clamp(bh / 5, 2, 6);
+              const int padY = std::clamp(bh / 8, 1, 4);
+              cv::Mat padded = cropByQuadPaddedXY(bgr, polys[(size_t)idx], padX, padY, medianBoxHeight);
+              escCrops.push_back(!padded.empty() ? std::move(padded) : crops[(size_t)idx]);
+            } else {
+              escCrops.push_back(crops[(size_t)idx]);
+            }
+          }
           try {
             if (!highAccRec_) {
               StageTimer lt("load_high_acc_rec");
               const int workers = recWorkers_ > 0 ? recWorkers_ : detectHardwareProfile().recWorkers;
+              // Cap high-acc predictor clones at 2 so large medium/server rec models don't
+              // blow past RAM on 16 GB hosts while still saturating CPU via intra-op threads.
+              const int hiWorkers = std::min(2, std::max(1, workers));
               EngineOptions opt = recOpt_;
-              opt.threads = 1;
+              opt.threads = std::max(1, workers / hiWorkers);
               highAccRec_ = std::make_unique<RecModel>(highAccRecDir_, opt);
-              highAccRec_->setWorkers(workers);
+              highAccRec_->setWorkers(hiWorkers);
             }
             StageTimer hrt("run_high_acc_rec");
             hrt.note("boxes=" + std::to_string(escCrops.size()));
-            std::vector<RecModel::Result> upgraded = highAccRec_->recognizeMany(escCrops, cancel);
+            std::vector<RecModel::Result> upgraded =
+                needsEnhanced ? highAccRec_->recognizeManyEnhanced(escCrops, cancel)
+                              : highAccRec_->recognizeMany(escCrops, cancel);
             if (upgraded.size() == escIdx.size()) {
               for (size_t k = 0; k < escIdx.size(); ++k) {
                 const int idx = escIdx[k];
                 if (!upgraded[k].text.empty() &&
-                    upgraded[k].score > results[(size_t)idx].score + 0.015) {
+                    upgraded[k].score > results[(size_t)idx].score + 0.03) {
                   results[(size_t)idx] = std::move(upgraded[k]);
                 }
               }

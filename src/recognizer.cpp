@@ -2138,20 +2138,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                                             hwProfile.detHighResLimit, effRefine);
       else
         ocr->setRefine(effRefine);
-      std::string effHighAccRec = dirs.highAccRec;
-      if (effHighAccRec.empty() && effRefine && dirs.enhance.mode != PreprocessMode::Manual &&
-          !dirs.modelsRoot.empty()) {
-        auto hasYml = [](const std::string& d) {
-          const std::string p = d + "/inference.yml";
-          const DWORD attr = GetFileAttributesW(widenUtf8(p).c_str());
-          return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
-        };
-        const std::string med = dirs.modelsRoot + "/PP-OCRv6_medium_rec";
-        const std::string srv = dirs.modelsRoot + "/PP-OCRv5_server_rec";
-        if (hasYml(med)) effHighAccRec = med;
-        else if (hasYml(srv)) effHighAccRec = srv;
-      }
-      ocr->setHighAccRecDir(effHighAccRec);
+      // Only escalate to highAccRec when explicitly configured (--rec-tier hybrid or
+      // --high-acc-rec); auto-enabling medium_rec on CPU multiplies latency 5-10x and
+      // can overwrite clean small_rec reads on tiny low-res crops.
+      ocr->setHighAccRecDir(dirs.highAccRec);
       int lastReportedPct = -1;
       auto onRecProgress = [&](int done, int total) {
         const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
@@ -2609,8 +2599,23 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         // cases so milder grids (which the loose metric may even reward) are left untouched.
         int wDenseRows = 0;
         const bool wOver = isOverSegmented(wirelessRebuilt.grid, &wDenseRows);
-        const bool catastrophic = (int)wirelessRebuilt.grid.size() > outerRows * 3;
-        if (!(wOver && catastrophic)) {
+        const int wRows = (int)wirelessRebuilt.grid.size();
+        const int wChars = wired_detail::textCharCount(wirelessRebuilt.grid);
+        const bool catastrophic = wRows > outerRows * 3;
+        int emptyCol0Cont = 0;
+        if (wRows >= 4 && !wirelessRebuilt.grid[0].empty() &&
+            wirelessRebuilt.grid[0].size() >= 3) {
+          for (int r = 1; r < wRows; ++r) {
+            if (wirelessRebuilt.grid[(size_t)r][0].empty() &&
+                !wirelessRebuilt.grid[(size_t)r - 1][0].empty()) {
+              ++emptyCol0Cont;
+            }
+          }
+        }
+        const bool shattersMultiline =
+            ocrWellMatched && outerRows >= 3 && wRows > (int)(outerRows * 1.20) &&
+            wChars < (int)(outerChars * 1.06) && (wOver || emptyCol0Cont >= 2);
+        if (!(wOver && catastrophic) && !shattersMultiline) {
           result = std::move(wirelessRebuilt);
         }
       }

@@ -1299,7 +1299,7 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
       curY = sum / (double)rows.back().size();
     }
   }
-  const int R = (int)rows.size();
+  int R = (int)rows.size();
   if (R < 3) return false;
 
   // 2. Discover columns from 1D X-occupancy of multi-cell rows (skipping full-width
@@ -1388,6 +1388,7 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
     res.colPx.push_back(std::max(8.0, (double)(xs[(size_t)c + 1] - xs[(size_t)c])));
   res.rowPx.reserve((size_t)R);
 
+  std::vector<double> rowMinY((size_t)R, 0.0), rowMaxY((size_t)R, 0.0);
   for (int r = 0; r < R; ++r) {
     double minY = 1e18, maxY = -1e18;
     std::stable_sort(rows[(size_t)r].begin(), rows[(size_t)r].end(), [&](int a, int b) {
@@ -1397,6 +1398,8 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
       minY = std::min(minY, ocrBoxes[(size_t)idx].rect.y1);
       maxY = std::max(maxY, ocrBoxes[(size_t)idx].rect.y2);
     }
+    rowMinY[(size_t)r] = minY;
+    rowMaxY[(size_t)r] = maxY;
     res.rowPx.push_back(std::max(12.0, maxY - minY + 6.0));
 
     // Single wide title row spanning across multiple columns -> colspan=C.
@@ -1425,6 +1428,75 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
     }
   }
 
+  // Merge wrapped continuation rows (empty col 0 with tighter vertical gap than normal
+  // row-to-row spacing) back into their parent row so multi-line wireless cells don't
+  // inflate row count.
+  if (R >= 5 && C >= 3) {
+    int col0Filled = 0;
+    std::vector<double> intraGaps, interGaps;
+    for (int r = 0; r < R; ++r) {
+      if (!res.grid[(size_t)r][0].empty() && res.spans[(size_t)r][0].colspan == 1) ++col0Filled;
+      if (r == 0) continue;
+      if (res.spans[(size_t)r][0].colspan != 1 || res.spans[(size_t)r][0].anchorRow >= 0 ||
+          res.spans[(size_t)r - 1][0].colspan != 1)
+        continue;
+      const double gap = rowMinY[(size_t)r] - rowMaxY[(size_t)r - 1];
+      if (res.grid[(size_t)r][0].empty())
+        intraGaps.push_back(gap);
+      else
+        interGaps.push_back(gap);
+    }
+    if (col0Filled * 10 >= R * 3 && !intraGaps.empty() && !interGaps.empty()) {
+      std::sort(intraGaps.begin(), intraGaps.end());
+      std::sort(interGaps.begin(), interGaps.end());
+      const double medIntra = intraGaps[intraGaps.size() / 2];
+      const double medInter = interGaps[interGaps.size() / 2];
+      if (medIntra <= medInter * 0.82 || medIntra <= medH * 0.45) {
+        const double maxContGap = std::min(medInter * 0.92, std::max(medIntra * 1.35, medH * 0.50));
+        std::vector<std::vector<std::string>> newGrid;
+        std::vector<std::vector<CellSpan>> newSpans;
+        std::vector<double> newRowPx, newMinY, newMaxY;
+        newGrid.reserve((size_t)R);
+        newSpans.reserve((size_t)R);
+        newRowPx.reserve((size_t)R);
+        newMinY.reserve((size_t)R);
+        newMaxY.reserve((size_t)R);
+        for (int r = 0; r < R; ++r) {
+          const bool isContCand =
+              !newGrid.empty() && res.spans[(size_t)r][0].colspan == 1 &&
+              res.spans[(size_t)r][0].anchorRow < 0 && res.grid[(size_t)r][0].empty() &&
+              newSpans.back()[0].colspan == 1 && !newGrid.back()[0].empty() &&
+              (rowMinY[(size_t)r] - newMaxY.back()) <= maxContGap;
+          if (isContCand) {
+            for (int c = 1; c < C; ++c) {
+              if (res.grid[(size_t)r][(size_t)c].empty()) continue;
+              if (!newGrid.back()[(size_t)c].empty()) newGrid.back()[(size_t)c] += " ";
+              newGrid.back()[(size_t)c] += res.grid[(size_t)r][(size_t)c];
+            }
+            newMaxY.back() = std::max(newMaxY.back(), rowMaxY[(size_t)r]);
+            newRowPx.back() = std::max(12.0, newMaxY.back() - newMinY.back() + 6.0);
+          } else {
+            const int dstIdx = (int)newGrid.size();
+            newGrid.push_back(std::move(res.grid[(size_t)r]));
+            newSpans.push_back(std::move(res.spans[(size_t)r]));
+            for (int c = 0; c < C; ++c) {
+              if (newSpans.back()[(size_t)c].anchorRow >= 0)
+                newSpans.back()[(size_t)c].anchorRow = dstIdx;
+            }
+            newRowPx.push_back(res.rowPx[(size_t)r]);
+            newMinY.push_back(rowMinY[(size_t)r]);
+            newMaxY.push_back(rowMaxY[(size_t)r]);
+          }
+        }
+        res.grid = std::move(newGrid);
+        res.spans = std::move(newSpans);
+        res.rowPx = std::move(newRowPx);
+        R = (int)res.grid.size();
+      }
+    }
+  }
+
+  const bool postRecoversRows = (R >= outerRows + 2);
   const int newChars = wired_detail::textCharCount(res.grid);
   if (newChars < (int)(outerChars * 0.98)) return false;
   int newNonEmpty = 0;
@@ -1433,7 +1505,7 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
       if (!cell.empty()) ++newNonEmpty;
     }
   }
-  if (!recoversRows && !recoversText) {
+  if (!postRecoversRows && !recoversText) {
     const bool okSingleDrop = recoversSingleDroppedRow && (newChars >= outerChars + 4) &&
                               (outerNonEmptyCells <= 0 || newNonEmpty >= outerNonEmptyCells + 3);
     const bool okCrushedCols = recoversCrushedCols &&
