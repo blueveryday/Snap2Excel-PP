@@ -3820,14 +3820,36 @@ bool copyTextToClipboard(const std::wstring& text, const std::string& html = {})
 
 bool copyTableAsTsv() {
   if (g->grid.empty()) return false;
+  size_t maxCols = 0;
+  for (const auto& r : g->grid) maxCols = std::max(maxCols, r.size());
+  const tr::SheetLayout layout = tr::SheetLayout::autoFit(g->grid, &g->spans, false);
+  std::vector<int> colPx(maxCols, 64);
+  for (size_t c = 0; c < maxCols && c < layout.colWidth.size(); ++c) {
+    colPx[c] = (int)std::lround(layout.colWidth[c] * 7.0 + 5.0);
+  }
+
   std::wstring out;
   std::string body = "<table>";
+  if (maxCols > 0) {
+    body += "<colgroup>";
+    for (size_t c = 0; c < maxCols; ++c) {
+      double pt = colPx[c] * 0.75;
+      body += "<col width=\"" + std::to_string(colPx[c]) +
+              "\" style=\"mso-width-source:userset;width:" + tr::xlsx_detail::fmtMetric(pt) +
+              "pt\">";
+    }
+    body += "</colgroup>";
+  }
   auto spanAt = [&](size_t r, size_t c) {
     if (r >= g->spans.size() || c >= g->spans[r].size()) return tr::CellSpan{};
     return g->spans[r][c];
   };
   for (size_t r = 0; r < g->grid.size(); ++r) {
-    body += "<tr>";
+    double rowPt = (r < layout.rowHeight.size()) ? layout.rowHeight[r] : 20.0;
+    int rowPx = (int)std::lround(rowPt / 0.75);
+    body += "<tr height=\"" + std::to_string(rowPx) +
+            "\" style=\"mso-height-source:userset;height:" + tr::xlsx_detail::fmtMetric(rowPt) +
+            "pt\">";
     for (size_t c = 0; c < g->grid[r].size(); ++c) {
       // TSV cannot carry a line break inside a field, so it becomes a space; the
       // HTML fragment keeps the break as <br> for Excel / WPS to render.
@@ -3859,13 +3881,21 @@ bool copyTableAsTsv() {
       out += utf8ToWide(tsvCell);
       tr::CellSpan span = spanAt(r, c);
       if (span.anchorRow >= 0) continue;  // covered by a merge; the anchor emits it
+      int cEnd = std::min((int)maxCols, (int)c + std::max(1, span.colspan));
+      double spanW = 0.0;
+      int cellPx = 0;
+      for (int cc = (int)c; cc < cEnd; ++cc) {
+        if ((size_t)cc < layout.colWidth.size()) spanW += layout.colWidth[(size_t)cc];
+        cellPx += colPx[(size_t)cc];
+      }
+      const bool needsWrap = tr::xlsx_detail::cellNeedsWrap(g->grid[r][c], spanW, false);
       std::string attrs;
       if (span.colspan > 1) attrs += " colspan=\"" + std::to_string(span.colspan) + "\"";
       if (span.rowspan > 1) attrs += " rowspan=\"" + std::to_string(span.rowspan) + "\"";
-      // Without this Excel treats the <br> as a row separator instead of an
-      // in-cell line break.
-      if (g->grid[r][c].find('\n') != std::string::npos)
-        attrs += " style=\"mso-data-placement:same-cell\"";
+      attrs += " width=\"" + std::to_string(cellPx) + "\"";
+      std::string style = "width:" + tr::xlsx_detail::fmtMetric(cellPx * 0.75) + "pt;";
+      if (needsWrap) style += "white-space:normal;word-wrap:break-word;";
+      attrs += " style=\"" + style + "\"";
       // x:str makes WPS/Excel keep the exact OCR text. Otherwise WPS re-parses
       // numbers ("40.000" -> "40") and shows ###### for values with thousands
       // separators that do not fit its default column width.
@@ -3878,7 +3908,12 @@ bool copyTableAsTsv() {
 
   // CF_HTML: offsets are byte positions in the UTF-8 payload.
   const std::string open =
-      "<html xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><body><!--StartFragment-->";
+      "<html xmlns:x=\"urn:schemas-microsoft-com:office:excel\">"
+      "<head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">"
+      "<style>table{border-collapse:collapse;}"
+      "td{vertical-align:middle;mso-number-format:\"\\@\";}"
+      "br{mso-data-placement:same-cell;}</style></head>"
+      "<body><!--StartFragment-->";
   const std::string close = "<!--EndFragment--></body></html>";
   const std::string doc = open + body + close;
   const std::string headerTemplate =
@@ -4095,6 +4130,11 @@ bool sendTableToWps(const std::vector<std::vector<std::string>>& grid,
     return false;
   }
 
+  const bool hasLayout = layout.colWidth.size() >= cols && layout.rowHeight.size() >= rows;
+  const tr::SheetLayout computedLayout =
+      hasLayout ? tr::SheetLayout{} : tr::SheetLayout::autoFit(grid, &spans, false);
+  const tr::SheetLayout& effLayout = hasLayout ? layout : computedLayout;
+
   _variant_t start = wpsGet(sheet.pdispVal, L"Cells",
                             {_variant_t(row), _variant_t(col)});
   _variant_t end = wpsGet(sheet.pdispVal, L"Cells",
@@ -4104,14 +4144,22 @@ bool sendTableToWps(const std::vector<std::vector<std::string>>& grid,
   bool ok = range.pdispVal != nullptr;
   if (ok) {
     ok = wpsPut(range.pdispVal, L"NumberFormat", _variant_t(L"@"));
-    // Wrap is turned on per cell below only where the text has a line break, so
-    // single-line cells keep their row height.
+    // Wrap is turned on per cell below where the text has a line break or exceeds its
+    // spanned column width, so single-line cells never wrap unexpectedly.
     ok = wpsPut(range.pdispVal, L"WrapText", _variant_t(false)) && ok;
+    wpsPut(range.pdispVal, L"VerticalAlignment", _variant_t((long)-4108));  // xlVAlignCenter
   }
 
   auto spanAt = [&](size_t r, size_t c) {
     if (r >= spans.size() || c >= spans[r].size()) return tr::CellSpan{};
     return spans[r][c];
+  };
+  auto cellShouldWrap = [&](size_t r, size_t c) {
+    tr::CellSpan sp = spanAt(r, c);
+    int cEnd = std::min((int)cols, (int)c + std::max(1, sp.colspan));
+    double spanW = 0.0;
+    for (int cc = (int)c; cc < cEnd; ++cc) spanW += effLayout.colWidth[(size_t)cc];
+    return tr::xlsx_detail::cellNeedsWrap(grid[r][c], spanW, false);
   };
   // One array put covers every cell. Fall back to per-cell writes only if the
   // automation server rejects the array assignment.
@@ -4129,19 +4177,19 @@ bool sendTableToWps(const std::vector<std::vector<std::string>>& grid,
         }
         std::wstring text = utf8ToWide(grid[r][c]);
         ok = wpsPut(cell.pdispVal, L"Value2", _variant_t(text.c_str())) && ok;
-        if (grid[r][c].find('\n') != std::string::npos)
+        if (cellShouldWrap(r, c))
           ok = wpsPut(cell.pdispVal, L"WrapText", _variant_t(true)) && ok;
       }
     }
   }
 
-  // WPS auto-wraps batch-assigned cells that contain a line break, but set it
-  // explicitly so the row height stays correct regardless of that behavior.
+  // Explicitly enable WrapText on multi-line and long wrapped cells so WPS wraps
+  // cleanly within the auto-fitted column widths.
   if (batchOk) {
     for (size_t r = 0; r < rows; ++r) {
       for (size_t c = 0; c < grid[r].size(); ++c) {
-        if (grid[r][c].find('\n') == std::string::npos) continue;
         if (spanAt(r, c).anchorRow >= 0) continue;
+        if (!cellShouldWrap(r, c)) continue;
         _variant_t cell = wpsGet(sheet.pdispVal, L"Cells",
                                  {_variant_t(row + (long)r),
                                   _variant_t(col + (long)c)});
@@ -4166,29 +4214,32 @@ bool sendTableToWps(const std::vector<std::vector<std::string>>& grid,
   }
 
   for (size_t c = 0; c < cols; ++c) {
-    int w = 0;
-    if (c < layout.colWidth.size()) {
-      w = layout.colWidth[c];
-    } else {
-      for (const auto& r : grid) {
-        if (c < r.size()) w = std::max(w, tr::xlsx_detail::displayWidth(r[c]));
-      }
-    }
     _variant_t column = wpsGet(sheet.pdispVal, L"Columns",
                                {_variant_t(col + (long)c)});
     if (!column.pdispVal) {
       ok = false;
       continue;
     }
-    ok = wpsPut(column.pdispVal, L"ColumnWidth",
-                _variant_t((double)std::clamp(w + 2, 8, 60))) && ok;
+    double w = std::clamp(effLayout.colWidth[c], 6.0, 60.0);
+    ok = wpsPut(column.pdispVal, L"ColumnWidth", _variant_t(w)) && ok;
   }
 
-  for (size_t r = 0; r < layout.rowHeight.size() && r < rows; ++r) {
+  // Let WPS auto-fit rows to its active font first, then guarantee at least the
+  // computed wrapped height (WPS AutoFit ignores merged cells).
+  if (range.pdispVal) {
+    _variant_t entireRow = wpsGet(range.pdispVal, L"EntireRow");
+    if (entireRow.pdispVal) wpsCall(entireRow.pdispVal, L"AutoFit");
+  }
+  for (size_t r = 0; r < rows; ++r) {
     _variant_t rowObj = wpsGet(sheet.pdispVal, L"Rows", {_variant_t(row + (long)r)});
-    if (rowObj.pdispVal)
-      wpsPut(rowObj.pdispVal, L"RowHeight",
-             _variant_t((double)std::clamp(layout.rowHeight[r], 12, 240)));
+    if (!rowObj.pdispVal) continue;
+    _variant_t curVar = wpsGet(rowObj.pdispVal, L"RowHeight");
+    double curH = (curVar.vt == VT_R8 || curVar.vt == VT_R4 || curVar.vt == VT_I4)
+                      ? (double)curVar
+                      : 0.0;
+    double targetH = std::clamp(std::max(curH, effLayout.rowHeight[r]), 15.0, 409.0);
+    if (curH <= 0.0 || std::abs(targetH - curH) > 0.5)
+      wpsPut(rowObj.pdispVal, L"RowHeight", _variant_t(targetH));
   }
 
   // Bringing WPS to the foreground is done on the UI thread once the write finishes.
@@ -4218,7 +4269,7 @@ void beginSendTableToWps(bool returnToTray) {
   const HWND hwnd = g->hwnd;
   auto grid = g->grid;
   auto spans = g->spans;
-  auto layout = g->sheetLayout;
+  auto layout = tr::SheetLayout::autoFit(grid, &spans, false);
   g->wpsWriter = std::thread([hwnd, grid = std::move(grid), spans = std::move(spans),
                               layout = std::move(layout)]() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -4788,7 +4839,7 @@ void activateTable(int idx) {
   g->rawRowPx.clear();
   g->rawRowPx.reserve(t.rowPx.size());
   for (double v : t.rowPx) g->rawRowPx.push_back((float)v);
-  g->sheetLayout = tr::SheetLayout::fromPixels(t.colPx, t.rowPx);
+  g->sheetLayout = tr::SheetLayout::autoFit(t.grid, &t.spans, g->xlsxVisualStyle);
   recomputeColumnWidths();
   g->scrollX = g->scrollY = 0.0f;
   g->hoverRow = g->hoverCol = -1;
@@ -4950,12 +5001,15 @@ void openImageDialog() {
 // there is only one (keeps the Golden-equivalent output path).
 bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false) {
   if (g->tables.empty()) return false;
+  const tr::XlsxOptions opt =
+      useDefaultOptions ? tr::XlsxOptions{} : tr::XlsxOptions{g->xlsxSmartTypes, g->xlsxVisualStyle};
   std::vector<tr::SheetLayout> layouts;
   layouts.reserve(g->tables.size());
   std::vector<tr::SheetSpec> sheets;
   sheets.reserve(g->tables.size());
   for (size_t i = 0; i < g->tables.size(); ++i) {
-    layouts.push_back(tr::SheetLayout::fromPixels(g->tables[i].colPx, g->tables[i].rowPx));
+    layouts.push_back(
+        tr::SheetLayout::autoFit(g->tables[i].grid, &g->tables[i].spans, opt.visualStyle));
     const std::string name =
         !g->tables[i].sheetName.empty()
             ? g->tables[i].sheetName
@@ -4963,8 +5017,6 @@ bool writeAllTablesXlsx(const std::wstring& path, bool useDefaultOptions = false
     sheets.push_back(
         {name, &g->tables[i].grid, &g->tables[i].spans, &layouts[i]});
   }
-  const tr::XlsxOptions opt =
-      useDefaultOptions ? tr::XlsxOptions{} : tr::XlsxOptions{g->xlsxSmartTypes, g->xlsxVisualStyle};
   if (sheets.size() == 1)
     tr::writeXlsx(wideToUtf8(path), g->tables[0].grid, sheets[0].name, &g->tables[0].spans,
                   &layouts[0], opt);

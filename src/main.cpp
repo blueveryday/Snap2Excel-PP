@@ -494,19 +494,20 @@ int main(int argc, char** argv) {
       const auto tEnd = std::chrono::steady_clock::now();
       if (results.empty()) throw std::runtime_error("未识别出表格内容");
 
+      const tr::XlsxOptions xlsxOpt{args.styled, args.styled};
       std::vector<tr::SheetLayout> layouts;
       layouts.reserve(results.size());
       std::vector<tr::SheetSpec> sheets;
       sheets.reserve(results.size());
       for (size_t ti = 0; ti < results.size(); ++ti) {
-        layouts.push_back(tr::SheetLayout::fromPixels(results[ti].colPx, results[ti].rowPx));
+        layouts.push_back(
+            tr::SheetLayout::autoFit(results[ti].grid, &results[ti].spans, xlsxOpt.visualStyle));
         const std::string name =
             !results[ti].sheetName.empty()
                 ? results[ti].sheetName
                 : (results.size() == 1 ? std::string("Sheet1") : "Sheet" + std::to_string(ti + 1));
         sheets.push_back(tr::SheetSpec{name, &results[ti].grid, &results[ti].spans, &layouts[ti]});
       }
-      const tr::XlsxOptions xlsxOpt{args.styled, args.styled};
       if (sheets.size() == 1)
         tr::writeXlsx(outPath, results[0].grid, sheets[0].name, &results[0].spans, &layouts[0],
                       xlsxOpt);
