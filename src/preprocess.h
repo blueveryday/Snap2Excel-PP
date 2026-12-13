@@ -1928,7 +1928,8 @@ inline double probeSpeckleNoiseRatio(const cv::Mat& gray) {
       ++total;
       const int mv = mCur[x];
       if (std::abs((int)gCur[x] - mv) < 52) continue;
-      // Require >= 6 of 8 neighbors to agree with local median so glyph strokes are excluded.
+      // Require all 8 neighbors to agree with local median so 1-px table rules (6 agreeing
+      // neighbors) and thin glyph stroke endpoints (7 agreeing neighbors) are untouched.
       int agree = 0;
       if (std::abs((int)gPrev[x - 1] - mv) <= 22) ++agree;
       if (std::abs((int)gPrev[x] - mv) <= 22) ++agree;
@@ -1938,7 +1939,7 @@ inline double probeSpeckleNoiseRatio(const cv::Mat& gray) {
       if (std::abs((int)gNext[x - 1] - mv) <= 22) ++agree;
       if (std::abs((int)gNext[x] - mv) <= 22) ++agree;
       if (std::abs((int)gNext[x + 1] - mv) <= 22) ++agree;
-      if (agree >= 6) ++impulse;
+      if (agree == 8) ++impulse;
     }
   }
   return total > 0 ? (double)impulse / (double)total : 0.0;
@@ -1973,7 +1974,7 @@ inline cv::Mat maybeDenoiseSpeckle(const cv::Mat& bgr, PreprocessInfo* info) {
       if (std::abs((int)gNext[x - 1] - mv) <= 22) ++agree;
       if (std::abs((int)gNext[x] - mv) <= 22) ++agree;
       if (std::abs((int)gNext[x + 1] - mv) <= 22) ++agree;
-      if (agree >= 6) {
+      if (agree == 8) {
         mp[x] = 255;
         ++impulse;
       }

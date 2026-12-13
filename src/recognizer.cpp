@@ -2669,9 +2669,17 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
             recovered.grid.empty() ? 0 : (int)recovered.grid[0].size();
         const bool groupedRows = recoveredRows > 0 && recoveredRows < selfRows;
         const bool selfUnderSegmented = selfRows < (int)(ocrRows * 0.85);
+        int ocrChars = 0;
+        for (const auto& b : ocrBoxes) {
+          for (char ch : b.text) {
+            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') ++ocrChars;
+          }
+        }
+        const int baselineChars =
+            std::min(wired_detail::textCharCount(result.grid), ocrChars);
         const bool keepsText =
             wired_detail::textCharCount(recovered.grid) >=
-            (int)(wired_detail::textCharCount(result.grid) * 0.90);
+            (int)(baselineChars * 0.90);
         if (recoveredCols >= 2 && (groupedRows || selfUnderSegmented) && keepsText) {
           result = std::move(recovered);
         }

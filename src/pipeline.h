@@ -787,6 +787,267 @@ class OcrPipeline {
   static constexpr int kDetTileCoreHeight = 1024;  // rows owned by one band
   static constexpr int kDetTilePad = 256;          // context above/below the core
 
+  // When DBNet downscales narrow multi-line wrapped CJK cells, inter-line gaps shrink below
+  // inter-character gaps and DBNet groups glyphs into bogus vertical strips (h >= 1.5*w),
+  // causing cropByQuad to rotate them 90 deg and scramble text column-by-column. Re-detecting
+  // only those local vertical-box clusters at 1.5x resolution recovers clean horizontal lines
+  // with near-zero cost and leaves genuine vertical text unchanged.
+  void repairVerticalClusterPolys(const cv::Mat& img,
+                                  std::vector<std::vector<cv::Point>>& polys,
+                                  std::vector<double>* scores,
+                                  const std::atomic<bool>* cancel) {
+    const int n = (int)polys.size();
+    if (n < 10 || img.empty()) return;
+
+    std::vector<cv::Rect> bbs((size_t)n);
+    std::vector<int> horizHeights;
+    horizHeights.reserve((size_t)n);
+    int horizCount = 0;
+    for (int i = 0; i < n; ++i) {
+      if (polys[(size_t)i].empty()) continue;
+      bbs[(size_t)i] = cv::boundingRect(polys[(size_t)i]);
+      if (bbs[(size_t)i].width >= bbs[(size_t)i].height) {
+        ++horizCount;
+        if (bbs[(size_t)i].height >= 6) horizHeights.push_back(bbs[(size_t)i].height);
+      }
+    }
+    if (horizCount < 8 || horizHeights.size() < 8) return;
+    std::nth_element(horizHeights.begin(),
+                     horizHeights.begin() + (std::ptrdiff_t)(horizHeights.size() / 2),
+                     horizHeights.end());
+    const double medH = (double)horizHeights[horizHeights.size() / 2];
+    if (medH < 6.0 || medH > 40.0) return;
+
+    std::vector<int> vertIdx;
+    for (int i = 0; i < n; ++i) {
+      const cv::Rect& r = bbs[(size_t)i];
+      if (r.width <= 0 || r.height <= 0) continue;
+      if ((double)r.height >= (double)r.width * 1.45 &&
+          (double)r.width <= medH * 2.2 &&
+          (double)r.height >= medH * 1.4) {
+        vertIdx.push_back(i);
+      }
+    }
+    // Skip genuine vertical-text documents where vertical strips rival horizontal lines.
+    if (vertIdx.empty() || horizCount < (int)vertIdx.size() * 2) return;
+
+    const int gapX = std::max(36, (int)std::lround(medH * 2.5));
+    const int gapY = std::max(16, (int)std::lround(medH * 1.2));
+    const int nv = (int)vertIdx.size();
+    std::vector<bool> vis((size_t)nv, false);
+
+    struct VertCluster {
+      cv::Rect innerRect;
+      int vertCount = 0;
+    };
+    std::vector<VertCluster> clusters;
+
+    for (int s = 0; s < nv; ++s) {
+      if (vis[(size_t)s]) continue;
+
+      std::vector<int> comp;
+      std::vector<int> q = {s};
+      vis[(size_t)s] = true;
+      for (size_t qi = 0; qi < q.size(); ++qi) {
+        const int u = q[qi];
+        comp.push_back(vertIdx[(size_t)u]);
+        const cv::Rect& ru = bbs[(size_t)vertIdx[(size_t)u]];
+        for (int v = 0; v < nv; ++v) {
+          if (vis[(size_t)v]) continue;
+          const cv::Rect& rv = bbs[(size_t)vertIdx[(size_t)v]];
+          const int dx = std::max({0, rv.x - (ru.x + ru.width), ru.x - (rv.x + rv.width)});
+          const int dy = std::max({0, rv.y - (ru.y + ru.height), ru.y - (rv.y + rv.height)});
+          if (dx <= gapX && dy <= gapY) {
+            vis[(size_t)v] = true;
+            q.push_back(v);
+          }
+        }
+      }
+
+      int minX = img.cols, minY = img.rows, maxX = 0, maxY = 0;
+      for (int idx : comp) {
+        const cv::Rect& r = bbs[(size_t)idx];
+        minX = std::min(minX, r.x);
+        minY = std::min(minY, r.y);
+        maxX = std::max(maxX, r.x + r.width);
+        maxY = std::max(maxY, r.y + r.height);
+      }
+      // Pull adjacent fragmented horizontal or merged-square boxes in the same narrow cell
+      // into the repair ROI so innerRect spans the full cell width.
+      const int nearPadX = std::max(24, (int)std::lround(medH * 2.0));
+      const int nearPadY = std::max(12, (int)std::lround(medH * 1.0));
+      bool hasAdjHoriz = false;
+      for (int i = 0; i < n; ++i) {
+        const cv::Rect& r = bbs[(size_t)i];
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (r.width > std::max(140, (int)std::lround(medH * 12.0))) continue;
+        if (r.height > std::max(120, (int)std::lround(medH * 6.0))) continue;
+        const int dx = std::max({0, r.x - maxX, minX - (r.x + r.width)});
+        const int dy = std::max({0, r.y - maxY, minY - (r.y + r.height)});
+        if (dx <= nearPadX && dy <= nearPadY) {
+          hasAdjHoriz = true;
+          minX = std::min(minX, r.x);
+          minY = std::min(minY, r.y);
+          maxX = std::max(maxX, r.x + r.width);
+          maxY = std::max(maxY, r.y + r.height);
+        }
+      }
+      if (comp.size() < 2 && !hasAdjHoriz && (double)(maxY - minY) < medH * 2.2) continue;
+
+      const int innerPad = std::max(4, (int)std::lround(medH * 0.4));
+      const int ix0 = std::max(0, minX - innerPad);
+      const int iy0 = std::max(0, minY - innerPad);
+      const int ix1 = std::min(img.cols, maxX + innerPad);
+      const int iy1 = std::min(img.rows, maxY + innerPad);
+      if (ix1 - ix0 < 8 || iy1 - iy0 < 8) continue;
+      clusters.push_back({cv::Rect(ix0, iy0, ix1 - ix0, iy1 - iy0), (int)comp.size()});
+    }
+    if (clusters.empty()) return;
+
+    // Merge any overlapping innerRects so every region is replaced at most once.
+    bool mergedAny = true;
+    while (mergedAny) {
+      mergedAny = false;
+      for (size_t i = 0; i < clusters.size() && !mergedAny; ++i) {
+        for (size_t j = i + 1; j < clusters.size(); ++j) {
+          if ((clusters[i].innerRect & clusters[j].innerRect).area() > 0) {
+            clusters[i].innerRect |= clusters[j].innerRect;
+            clusters[i].vertCount += clusters[j].vertCount;
+            clusters.erase(clusters.begin() + (std::ptrdiff_t)j);
+            mergedAny = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // Pack disjoint clusters into wide landscape strips (<= 1040x380) so nearby narrow
+    // columns on the same rows share a single upscaled DBNet pass with horizontal context.
+    std::sort(clusters.begin(), clusters.end(), [](const VertCluster& a, const VertCluster& b) {
+      return a.innerRect.y != b.innerRect.y ? a.innerRect.y < b.innerRect.y
+                                            : a.innerRect.x < b.innerRect.x;
+    });
+    const int cropPadX = std::max(48, (int)std::lround(medH * 3.5));
+    const int cropPadY = std::max(32, (int)std::lround(medH * 2.5));
+    struct RepairStrip {
+      cv::Rect span;
+      std::vector<size_t> cids;
+    };
+    std::vector<RepairStrip> strips;
+    for (size_t cid = 0; cid < clusters.size(); ++cid) {
+      const cv::Rect& ir = clusters[cid].innerRect;
+      bool packed = false;
+      for (auto& st : strips) {
+        const cv::Rect u = st.span | ir;
+        if (u.width + 2 * cropPadX <= 1040 && u.height + 2 * cropPadY <= 380) {
+          st.span = u;
+          st.cids.push_back(cid);
+          packed = true;
+          break;
+        }
+      }
+      if (!packed && strips.size() < 12) {
+        strips.push_back({ir, {cid}});
+      }
+    }
+
+    std::vector<bool> drop((size_t)n, false);
+    std::vector<std::vector<cv::Point>> addedPolys;
+    std::vector<double> addedScores;
+    const int savedDetLimit = det_->config().limitSideLen;
+    if (savedDetLimit < highResDetLimit_) det_->config().limitSideLen = highResDetLimit_;
+
+    for (const auto& st : strips) {
+      if (cancel && cancel->load()) {
+        det_->config().limitSideLen = savedDetLimit;
+        return;
+      }
+      const int cropY0 = std::max(0, st.span.y - cropPadY);
+      const int cropY1 = std::min(img.rows, st.span.y + st.span.height + cropPadY);
+      const int minWideW = std::min(img.cols, std::min(1040, std::max(960, (cropY1 - cropY0) * 2)));
+      const int desiredW = std::min(img.cols, std::max(st.span.width + 2 * cropPadX, minWideW));
+      const int spanCx = st.span.x + st.span.width / 2;
+      const int cropX0 = std::clamp(spanCx - desiredW / 2, 0, std::max(0, img.cols - desiredW));
+      const int cropX1 = std::min(img.cols, cropX0 + desiredW);
+      const cv::Rect cropRect(cropX0, cropY0, cropX1 - cropX0, cropY1 - cropY0);
+      if (cropRect.width < 16 || cropRect.height < 16) continue;
+
+      const int maxSide = std::max(cropRect.width, cropRect.height);
+      const double maxNoDownscale = (double)std::max(960, highResDetLimit_ - 32) / (double)maxSide;
+      const double scale = std::min(1.35, std::max(1.25, maxNoDownscale));
+      cv::Mat upscaled;
+      cv::resize(img(cropRect), upscaled,
+                 cv::Size(std::max(1, (int)std::lround(cropRect.width * scale)),
+                          std::max(1, (int)std::lround(cropRect.height * scale))),
+                 0, 0, cv::INTER_CUBIC);
+
+      std::vector<double> roiScores;
+      std::vector<std::vector<cv::Point>> roiPolys = det_->run(upscaled, &roiScores);
+      if (cancel && cancel->load()) {
+        det_->config().limitSideLen = savedDetLimit;
+        return;
+      }
+
+      // Map all polygons in this strip back to img coordinates once.
+      std::vector<cv::Rect> roiBbs(roiPolys.size());
+      for (size_t k = 0; k < roiPolys.size(); ++k) {
+        auto& poly = roiPolys[k];
+        if (poly.empty()) continue;
+        for (auto& pt : poly) {
+          pt.x = std::clamp(cropRect.x + (int)std::lround((double)pt.x / scale), 0, img.cols - 1);
+          pt.y = std::clamp(cropRect.y + (int)std::lround((double)pt.y / scale), 0, img.rows - 1);
+        }
+        roiBbs[k] = cv::boundingRect(poly);
+      }
+
+      for (size_t cid : st.cids) {
+        const cv::Rect& ir = clusters[cid].innerRect;
+        std::vector<size_t> keptIdx;
+        int newVerts = 0, newHoriz = 0;
+        for (size_t k = 0; k < roiPolys.size(); ++k) {
+          const cv::Rect& r = roiBbs[k];
+          if (r.width <= 0 || r.height <= 0) continue;
+          if (!ir.contains(cv::Point(r.x + r.width / 2, r.y + r.height / 2))) continue;
+          if ((double)r.height >= (double)r.width * 1.45 && (double)r.height >= medH * 1.4)
+            ++newVerts;
+          else if (r.width >= r.height)
+            ++newHoriz;
+          keptIdx.push_back(k);
+        }
+        if (newHoriz > 0 && newVerts < clusters[cid].vertCount) {
+          for (int i = 0; i < n; ++i) {
+            if (drop[(size_t)i]) continue;
+            const cv::Rect& r = bbs[(size_t)i];
+            if (ir.contains(cv::Point(r.x + r.width / 2, r.y + r.height / 2)))
+              drop[(size_t)i] = true;
+          }
+          for (size_t k : keptIdx) {
+            addedPolys.push_back(std::move(roiPolys[k]));
+            addedScores.push_back(k < roiScores.size() ? roiScores[k] : 1.0);
+          }
+        }
+      }
+    }
+    det_->config().limitSideLen = savedDetLimit;
+
+    if (addedPolys.empty()) return;
+    std::vector<std::vector<cv::Point>> merged;
+    merged.reserve((size_t)n + addedPolys.size());
+    std::vector<double> mergedScores;
+    if (scores) mergedScores.reserve((size_t)n + addedPolys.size());
+    for (int i = 0; i < n; ++i) {
+      if (drop[(size_t)i]) continue;
+      merged.push_back(std::move(polys[(size_t)i]));
+      if (scores && (size_t)i < scores->size()) mergedScores.push_back((*scores)[(size_t)i]);
+    }
+    for (size_t k = 0; k < addedPolys.size(); ++k) {
+      merged.push_back(std::move(addedPolys[k]));
+      if (scores) mergedScores.push_back(addedScores[k]);
+    }
+    polys = std::move(merged);
+    if (scores) *scores = std::move(mergedScores);
+  }
+
   // Returns DB polygons in full-image coordinates. `refinePolys` runs on the image the
   // polygons were detected on, before the band offset is added.
   std::vector<std::vector<cv::Point>> detectTextPolys(
@@ -794,6 +1055,8 @@ class OcrPipeline {
       const PolyRefiner& refinePolys, std::vector<double>* scores) {
     if (!isExtremeTall(bgr.rows, bgr.cols)) {
       std::vector<std::vector<cv::Point>> out = det_->run(bgr, scores);
+      if (cancel && cancel->load()) return {};
+      repairVerticalClusterPolys(bgr, out, scores, cancel);
       if (cancel && cancel->load()) return {};
       if (refinePolys) out = refinePolys(bgr, out);
       return out;
@@ -812,6 +1075,8 @@ class OcrPipeline {
       const cv::Mat band = bgr.rowRange(bandTop, bandBot);
       std::vector<double> bandScores;
       std::vector<std::vector<cv::Point>> bp = det_->run(band, &bandScores);
+      repairVerticalClusterPolys(band, bp, &bandScores, cancel);
+      if (cancel && cancel->load()) return {};
       if (refinePerBand && refinePolys) bp = refinePolys(band, bp);
       for (auto& poly : bp) {
         if (poly.empty()) continue;
