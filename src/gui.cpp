@@ -100,6 +100,12 @@ constexpr int kTrayMenuExit = 9003;
 constexpr int kTrayMenuSettings = 9004;
 constexpr int kTrayMenuUpdate = 9005;
 constexpr int kTrayMenuAutoCopyTsv = 9006;
+constexpr int kCellMenuEdit = 9101;
+constexpr int kCellMenuCopyCell = 9102;
+constexpr int kCellMenuCopyRow = 9103;
+constexpr int kCellMenuCopyCol = 9104;
+constexpr int kCellMenuCopyTable = 9105;
+constexpr int kCellMenuExportXlsx = 9106;
 
 #ifndef MAPVK_VSC_TO_VK_EX
 #define MAPVK_VSC_TO_VK_EX 3
@@ -141,7 +147,7 @@ constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
     {L"粘贴剪贴板截图", L"ScPasteMods", L"ScPasteVk", MOD_CONTROL, 'V', false},
     {L"开始识别", L"ScRunMods", L"ScRunVk", 0, VK_F5, false},
     {L"取消识别 / 关闭弹层", L"ScCancelMods", L"ScCancelVk", 0, VK_ESCAPE, false},
-    {L"导出 XLSX", L"ScExportMods", L"ScExportVk", MOD_CONTROL, 'S', false},
+    {L"导出 Excel", L"ScExportMods", L"ScExportVk", MOD_CONTROL, 'S', false},
     {L"复制单元格 / 整张表格", L"ScCopyMods", L"ScCopyVk", MOD_CONTROL, 'C', false},
     {L"聚焦云端 Token 输入框", L"ScTokenMods", L"ScTokenVk", MOD_CONTROL, 'T', false},
 };
@@ -173,6 +179,8 @@ constexpr const wchar_t* kPdfTextLayerValue = L"PdfTextLayer";
 constexpr const wchar_t* kPdfMergePagesValue = L"PdfMergePages";
 constexpr const wchar_t* kPdfStripPageNoiseValue = L"PdfStripPageNoise";
 constexpr const wchar_t* kPdfDpiValue = L"PdfDpi";
+constexpr const wchar_t* kSidebarCollapsedValue = L"SidebarCollapsed";
+constexpr const wchar_t* kAdvancedExpandedValue = L"AdvancedExpanded";
 
 enum SettingsTab {
   kSettingsTabRecognition = 0,
@@ -355,6 +363,12 @@ constexpr int kCtrlPdfChipStripNoise = 154;// PDF strip page-number/footer noise
 constexpr int kCtrlComboOcrDevice = 155;   // Paddle/PP-OCR execution device selector (Auto / GPU / CPU)
 constexpr int kCtrlComboPreprocessMode = 156;  // 1-click enhance preset template picker
 constexpr int kCtrlEnhanceAuto = 157;          // standalone smart-auto preprocessing toggle chip
+constexpr int kCtrlSidebarToggle = 158;        // title-bar toggle to collapse/expand left sidebar
+constexpr int kCtrlComboQuickMode = 159;       // plain-language recognition mode picker
+constexpr int kCtrlToggleAutoEnhance = 160;    // plain-language smart image enhancement toggle
+constexpr int kCtrlToggleAutoRec = 161;        // quick toggle: auto-recognize on file load
+constexpr int kCtrlAdvancedToggle = 162;       // collapsible accordion button for expert model controls
+constexpr int kCtrlResultRunNow = 163;         // centered CTA button in result card when ready to run
 
 // Unified Fluent UI design tokens
 constexpr float kGridGutterW = 42.0f;
@@ -771,6 +785,7 @@ enum class IconKind {
   Sliders,
   Keyboard,
   Document,
+  PanelLeft,
 };
 
 struct ExportOptionMeta {
@@ -781,9 +796,9 @@ struct ExportOptionMeta {
 };
 
 constexpr ExportOptionMeta kExportOptions[kExportOptionCount] = {
-    {L"复制表格 (TSV)", L"复制到剪贴板，可直接粘贴到 Excel / WPS", IconKind::Copy, L"1"},
+    {L"复制表格", L"复制到剪贴板，可直接粘贴到 Excel / WPS", IconKind::Copy, L"1"},
     {L"写入 WPS", L"直接写入当前 WPS 工作表并自动调整列宽", IconKind::Spreadsheet, L"2"},
-    {L"导出 XLSX", L"保存为标准 Excel (.xlsx) 工作簿文件", IconKind::Export, L"3"},
+    {L"导出 Excel", L"保存为标准 Excel (.xlsx) 工作簿文件", IconKind::Export, L"3"},
 };
 
 struct Ctrl {
@@ -851,6 +866,8 @@ struct Layout {
   D2D1_RECT_F tableCard{};
   D2D1_RECT_F tableHeader{};
   D2D1_RECT_F tableBody{};
+  D2D1_RECT_F tableFooter{};
+  D2D1_RECT_F quickModeHint{};
   D2D1_RECT_F enhanceHeader{};
   D2D1_RECT_F comboPopup{};
 };
@@ -1001,6 +1018,8 @@ struct AppState {
   bool autoCopyTsv = false;               // copy TSV after an in-window recognition
   bool autoCopyTsvBackground = false;     // copy TSV after a hotkey/tray (background) recognition
   bool autoRecognize = false;             // start recognition automatically after loading an image
+  bool sidebarCollapsed = false;          // hide left config sidebar for full 2-pane view
+  bool advancedExpanded = false;          // expand expert model/device/enhance controls in sidebar
   tr::EnhanceOptions enhance;             // granular capture enhancements
   tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::MinerU;  // 0=self, 1=basic, 2=standard, 3=advanced
   tr::VlmDevice vlmDevice = tr::VlmDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
@@ -1272,6 +1291,13 @@ const std::vector<ModelChoice> g_ocrDeviceChoices = {
     {L"自动（CUDA 优先 / CPU 回退）", L"auto", true},
     {L"仅 GPU（CUDA）", L"gpu", false},
     {L"仅 CPU", L"cpu", false},
+};
+const std::vector<ModelChoice> g_quickModeChoices = {
+    {L"离线标准（推荐）", L"mineru", true},
+    {L"离线精准（电子 PDF）", L"self", false},
+    {L"AI 视觉大模型（混合）", L"mineru-standard", false},
+    {L"AI 视觉大模型（全量）", L"mineru-advanced", false},
+    {L"云端识别（百度 / 腾讯）", L"cloud", false},
 };
 const std::vector<ModelChoice> g_preprocessModeChoices = {
     {L"预设模板…", L"custom", true},
@@ -2200,6 +2226,18 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
                       D2D1::Point2F(xR - h * 0.42f, cy + h * 0.38f), g->brush, sw * 0.9f, st);
       break;
     }
+    case IconKind::PanelLeft: {
+      D2D1_RECT_F box = D2D1::RectF(cx - h * 0.85f, cy - h * 0.72f, cx + h * 0.85f, cy + h * 0.72f);
+      g->dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 2.0f, 2.0f), g->brush, sw, st);
+      float divX = cx - h * 0.25f;
+      if (filled) {
+        D2D1_RECT_F pane = D2D1::RectF(box.left + 1.0f, box.top + 1.0f, divX, box.bottom - 1.0f);
+        g->dc->FillRoundedRectangle(D2D1::RoundedRect(pane, 1.2f, 1.2f), g->brush);
+      }
+      g->dc->DrawLine(D2D1::Point2F(divX, box.top + 0.5f), D2D1::Point2F(divX, box.bottom - 0.5f),
+                      g->brush, sw, st);
+      break;
+    }
     default:
       break;
   }
@@ -2346,6 +2384,34 @@ tr::OcrDevice currentOcrDevice() {
   return dirToOcrDevice(c->items[c->sel].dir);
 }
 
+const wchar_t* quickModeHintText(int sel) {
+  switch (sel) {
+    case 0: return L"常规截图与表格，速度快、纯离线";
+    case 1: return L"电子版 PDF 秒级直提，逐格精准对齐";
+    case 2: return L"电子 PDF 直提 + 复杂图 AI 识别";
+    case 3: return L"复杂版式 / 无线表 / 扫描件强力识别";
+    case 4: return L"使用云端 API 识别，请在下方配置密钥";
+    default: return L"";
+  }
+}
+
+void syncQuickModeFromUnderlying() {
+  Ctrl* qm = findCtrl(kCtrlComboQuickMode);
+  if (!qm) return;
+  if (sourceIsTencent() || sourceIsPaddleCloud()) {
+    qm->sel = 4;
+    return;
+  }
+  const std::wstring target = algorithmToDir(currentTableAlgorithm());
+  for (int i = 0; i < 4 && i < qm->itemCount; ++i) {
+    if (qm->items[i].dir == target) {
+      qm->sel = i;
+      return;
+    }
+  }
+  qm->sel = 0;
+}
+
 void initControls() {
   if (!g->controls.empty()) return;
   auto addBtn = [&](int id, const wchar_t* label, BtnVariant var, IconKind icon) {
@@ -2409,9 +2475,11 @@ void initControls() {
   addBtn(kCtrlAbout, L"", BtnVariant::Subtle, IconKind::GitHub);
   addBtn(kCtrlCheckUpdate, L"", BtnVariant::Subtle, IconKind::GitHubUpdate);
   addBtn(kCtrlSettings, L"", BtnVariant::Subtle, IconKind::Settings);
+  addBtn(kCtrlSidebarToggle, L"", BtnVariant::Subtle, IconKind::PanelLeft);
   addBtn(kCtrlInfoClose, L"", BtnVariant::Subtle, IconKind::Close);
   addBtn(kCtrlInfoCopy, L"", BtnVariant::Subtle, IconKind::Copy);
   setTip(kCtrlSettings, L"设置");
+  setTip(kCtrlSidebarToggle, L"收起 / 展开左侧设置栏");
   setTip(kCtrlCheckUpdate, L"检查 GitHub 更新 (v" APP_VERSION_W L")");
   setTip(kCtrlAbout, L"打开 GitHub 仓库");
   setTip(kCtrlPinToggle, L"窗口置顶");
@@ -2422,6 +2490,13 @@ void initControls() {
   addBtn(kCtrlPasteImage, L"粘贴截图", BtnVariant::Subtle, IconKind::Clipboard);
   addBtn(kCtrlClearImage, L"", BtnVariant::Subtle, IconKind::Close);
   setTip(kCtrlClearImage, L"清空当前文件与识别结果");
+  addCombo(kCtrlComboQuickMode, L"识别模式", g_quickModeChoices);
+  addToggle(kCtrlToggleAutoEnhance, L"智能画质修复",
+            L"自动检测截图倾斜、深色背景、水印或模糊并按需修复，清晰原图直接识别");
+  addToggle(kCtrlToggleAutoRec, L"导入后自动识别",
+            L"拖入、打开或粘贴图片后立即自动开始识别，无需再点「开始识别」");
+  addBtn(kCtrlAdvancedToggle, L"高级参数  ▸", BtnVariant::Subtle, IconKind::Sliders);
+  setTip(kCtrlAdvancedToggle, L"展开或收起底层模型、推理设备、云端密钥与单项图像增强选项");
   addCombo(kCtrlComboAlgorithm, L"识别算法", g_config.tableAlgorithms);
   if (Ctrl* alg = findCtrl(kCtrlComboAlgorithm)) {
     const std::wstring target = algorithmToDir(g->tableAlgorithm);
@@ -2485,14 +2560,17 @@ void initControls() {
   }
   addBtn(kCtrlEnhanceClear, L"清空", BtnVariant::Subtle, IconKind::None);
   setTip(kCtrlEnhanceClear, L"关闭智能自动并清空所有图像增强选项");
-  addToggle(kCtrlToggleAutoCopy, L"识别后自动复制 TSV",
-            L"仅影响窗口内发起的识别：完成后自动复制表格，可直接粘贴到 Excel / WPS。"
-            L"快捷键/托盘的后台识别由设置中的独立开关控制");
+  addToggle(kCtrlToggleAutoCopy, L"识别后自动复制",
+            L"识别完成后自动复制到剪贴板，可直接 Ctrl+V 粘贴到 Excel / WPS");
   addBtn(kCtrlResetModels, L"恢复推荐方案", BtnVariant::Subtle, IconKind::Reset);
   addBtn(kCtrlRunOrCancel, L"开始识别", BtnVariant::Accent, IconKind::Play);
-  addBtn(kCtrlExportXlsx, L"导出 XLSX", BtnVariant::Standard, IconKind::Export);
-  addBtn(kCtrlCopyTable, L"复制表格 (TSV)", BtnVariant::Standard, IconKind::Copy);
-  addBtn(kCtrlSendToWps, L"写入 WPS", BtnVariant::Standard, IconKind::Export);
+  addBtn(kCtrlResultRunNow, L"开始识别", BtnVariant::Accent, IconKind::Play);
+  addBtn(kCtrlExportXlsx, L"导出 Excel", BtnVariant::Standard, IconKind::Export);
+  addBtn(kCtrlCopyTable, L"复制表格", BtnVariant::Accent, IconKind::Copy);
+  addBtn(kCtrlSendToWps, L"写入 WPS", BtnVariant::Standard, IconKind::Spreadsheet);
+  setTip(kCtrlCopyTable, L"复制整张表格，可直接 Ctrl+V 粘贴到 Excel / WPS");
+  setTip(kCtrlExportXlsx, L"保存为标准 Excel (.xlsx) 工作簿文件");
+  setTip(kCtrlSendToWps, L"直接写入当前打开的 WPS 表格并自动调整列宽");
   addBtn(kCtrlTablePrev, L"<", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlTableNext, L">", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
@@ -2555,26 +2633,46 @@ void syncControlStates() {
   if (Ctrl* pasteBtn = findCtrl(kCtrlPasteImage)) {
     pasteBtn->tooltip = L"粘贴剪贴板截图" + shortcutSuffix(kScPasteImage);
   }
+  const bool showSidebar = !g->sidebarCollapsed;
+  const bool showAdv = showSidebar && g->advancedExpanded;
   const bool vlm = !tencent && algorithmUsesVlm();
-  setState(kCtrlComboAlgorithm, !g->busy && !tencent, !tencent);
-  setState(kCtrlComboVlmDevice, !g->busy && vlm, vlm);
-  setState(kCtrlComboOcrDevice, !g->busy && !tencent && !vlm, !tencent && !vlm);
-  setState(kCtrlComboSource, !g->busy);
-  setState(kCtrlComboStruct, !g->busy && !vlm, !tencent && !vlm);
-  setState(kCtrlComboDet, !g->busy && !cloud && !vlm, !cloud && !vlm);
-  setState(kCtrlComboRec, !g->busy && !cloud && !vlm, !cloud && !vlm);
-  setState(kCtrlCloudTokenEdit, !g->busy && !vlm, paddleCloud && !vlm);
-  setState(kCtrlCloudTokenSave, !g->busy && !vlm, paddleCloud && !vlm);
-  setState(kCtrlTencentIdEdit, !g->busy, tencent);
-  setState(kCtrlTencentKeyEdit, !g->busy, tencent);
-  setState(kCtrlTencentSave, !g->busy, tencent);
+  syncQuickModeFromUnderlying();
+  setState(kCtrlComboQuickMode, !g->busy, showSidebar);
+  setState(kCtrlToggleAutoRec, !g->busy, showSidebar);
+  if (Ctrl* ar = findCtrl(kCtrlToggleAutoRec)) {
+    ar->checked = g->autoRecognize;
+  }
+  setState(kCtrlAdvancedToggle, true, showSidebar);
+  if (Ctrl* adv = findCtrl(kCtrlAdvancedToggle)) {
+    adv->label = g->advancedExpanded ? L"收起高级参数  ▴" : L"高级参数  ▾";
+    adv->checked = g->advancedExpanded;
+  }
+  setState(kCtrlComboAlgorithm, !g->busy && !tencent, showAdv && !tencent);
+  setState(kCtrlComboVlmDevice, !g->busy && vlm, showAdv && vlm);
+  setState(kCtrlComboOcrDevice, !g->busy && !tencent && !vlm, showAdv && !tencent && !vlm);
+  setState(kCtrlComboSource, !g->busy, showAdv);
+  setState(kCtrlComboStruct, !g->busy && !vlm, showAdv && !tencent && !vlm);
+  setState(kCtrlComboDet, !g->busy && !cloud && !vlm, showAdv && !cloud && !vlm);
+  setState(kCtrlComboRec, !g->busy && !cloud && !vlm, showAdv && !cloud && !vlm);
+  setState(kCtrlCloudTokenEdit, !g->busy && !vlm, showAdv && paddleCloud && !vlm);
+  setState(kCtrlCloudTokenSave, !g->busy && !vlm, showAdv && paddleCloud && !vlm);
+  setState(kCtrlTencentIdEdit, !g->busy, showAdv && tencent);
+  setState(kCtrlTencentKeyEdit, !g->busy, showAdv && tencent);
+  setState(kCtrlTencentSave, !g->busy, showAdv && tencent);
   const bool multiTables = !g->busy && g->tables.size() > 1;
   setState(kCtrlTablePrev, multiTables, multiTables);
   setState(kCtrlTableNext, multiTables, multiTables);
   const bool autoEnhanceOn = (g->enhance.mode == tr::PreprocessMode::Auto);
+  if (Ctrl* ae = findCtrl(kCtrlToggleAutoEnhance)) {
+    ae->enabled = !g->busy && !tencent;
+    ae->visible = showSidebar && !tencent;
+    ae->checked = autoEnhanceOn;
+    ae->label = (!autoEnhanceOn && g->enhance.hasActiveModeOrFlags()) ? L"智能画质修复（手动）"
+                                                                      : L"智能画质修复";
+  }
   if (Ctrl* au = findCtrl(kCtrlEnhanceAuto)) {
     au->enabled = !g->busy && !tencent;
-    au->visible = !tencent;
+    au->visible = showAdv && !tencent;
     au->checked = autoEnhanceOn;
     au->tooltip =
         tencent
@@ -2582,14 +2680,14 @@ void syncControlStates() {
             : L"开启后自动检测图像画质并按需修复（优先原图直出，仅检测到确凿缺陷时处理）；"
               L"点击下方任意单项开关或套用模板将自动切换为手动组合";
   }
-  setState(kCtrlComboPreprocessMode, !g->busy && !tencent, !tencent);
+  setState(kCtrlComboPreprocessMode, !g->busy && !tencent, showAdv && !tencent);
   if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
     pm->sel = matchEnhanceTemplateIndex(g->enhance);
   }
   for (int i = 0; i < kEnhanceItemCount; ++i) {
     if (Ctrl* chip = findCtrl(kCtrlEnhanceChipBase + i)) {
       chip->enabled = !g->busy && !tencent;
-      chip->visible = true;
+      chip->visible = showAdv;
       chip->checked = !autoEnhanceOn && (g->enhance.*(kEnhanceItems[i].field));
       if (tencent) {
         chip->tooltip = L"腾讯云模式由云端直接处理，不适用本地图像增强";
@@ -2604,15 +2702,24 @@ void syncControlStates() {
     }
   }
   const bool hasAnyEnhance = g->enhance.hasActiveModeOrFlags();
-  setState(kCtrlEnhanceClear, !g->busy && !tencent && hasAnyEnhance, !tencent && hasAnyEnhance);
-  setState(kCtrlToggleAutoCopy, !g->busy, true);
+  setState(kCtrlEnhanceClear, !g->busy && !tencent && hasAnyEnhance,
+           showAdv && !tencent && hasAnyEnhance);
+  setState(kCtrlToggleAutoCopy, !g->busy, showSidebar);
   if (Ctrl* ac = findCtrl(kCtrlToggleAutoCopy)) {
     ac->checked = g->autoCopyTsv;
   }
-  setState(kCtrlResetModels, !g->busy);
-  setState(kCtrlExportXlsx, !g->busy && hasGrid);
-  setState(kCtrlCopyTable, !g->busy && hasGrid);
-  setState(kCtrlSendToWps, !g->busy && hasGrid && !g->wpsWriting);
+  setState(kCtrlResetModels, !g->busy, showAdv);
+  setState(kCtrlExportXlsx, !g->busy && hasGrid, !g->busy && hasGrid);
+  setState(kCtrlCopyTable, !g->busy && hasGrid, !g->busy && hasGrid);
+  setState(kCtrlSendToWps, !g->busy && hasGrid && !g->wpsWriting, !g->busy && hasGrid);
+  setState(kCtrlResultRunNow, !g->busy && hasImg, !g->busy && hasImg && !hasGrid);
+  if (Ctrl* rn = findCtrl(kCtrlResultRunNow)) {
+    rn->label = L"开始识别" + shortcutSuffix(kScStartRec);
+  }
+  if (Ctrl* sb = findCtrl(kCtrlSidebarToggle)) {
+    sb->checked = showSidebar;
+    sb->tooltip = showSidebar ? L"收起左侧设置栏（获得更大视图）" : L"展开左侧设置栏";
+  }
   setState(kCtrlZoomOut, hasImg, hasImg);
   setState(kCtrlZoomFit, hasImg, hasImg);
   setState(kCtrlZoom100, hasImg, hasImg);
@@ -2697,14 +2804,16 @@ void syncControlStates() {
     if (g->busy) {
       const bool cancelling = g->cancel.load();
       runBtn->enabled = !cancelling;
+      runBtn->visible = true;
       runBtn->variant = BtnVariant::Danger;
       runBtn->icon = IconKind::Stop;
       runBtn->label = cancelling ? L"正在取消…" : L"取消识别";
     } else {
       runBtn->enabled = hasImg;
-      runBtn->variant = BtnVariant::Accent;
+      runBtn->visible = showSidebar || (hasImg && hasGrid);
+      runBtn->variant = showSidebar ? BtnVariant::Accent : BtnVariant::Subtle;
       runBtn->icon = IconKind::Play;
-      runBtn->label = hasGrid ? L"重新识别" : L"开始识别";
+      runBtn->label = hasGrid ? L"重新识别" : (L"开始识别" + shortcutSuffix(kScStartRec));
     }
   }
 }
@@ -2724,7 +2833,8 @@ void layoutUI() {
   const float titleH = 44.0f;
   const float capBtnW = 46.0f;
   const float pad = 16.0f;
-  const float sidebarW = 264.0f;
+  const bool showSidebar = !g->sidebarCollapsed;
+  const float sidebarW = showSidebar ? 256.0f : 0.0f;
 
   // Title bar
   g->layout.titleBar = D2D1::RectF(0, 0, W, titleH);
@@ -2738,157 +2848,187 @@ void layoutUI() {
   const float tbTop = 7.0f;
   const float tbBot = titleH - 7.0f;
   float tbRight = g->layout.capMin.left - 12.0f;
-  for (int id : {kCtrlThemeToggle, kCtrlPinToggle, kCtrlAbout, kCtrlCheckUpdate, kCtrlSettings}) {
+  for (int id : {kCtrlThemeToggle, kCtrlPinToggle, kCtrlAbout, kCtrlCheckUpdate, kCtrlSettings,
+                 kCtrlSidebarToggle}) {
     if (Ctrl* c = findCtrl(id)) {
       c->rect = D2D1::RectF(tbRight - tbBtnW, tbTop, tbRight, tbBot);
       tbRight -= (tbBtnW + tbBtnGap);
     }
   }
 
-  // Column 1 (Left): Model Configuration & Recognition/Export Actions
+  // Column 1 (Left): Simplified Quick Controls + Collapsible Advanced Accordion
   for (Ctrl& c : g->controls) c.inSidebarScroll = false;
-  g->layout.sidebar = D2D1::RectF(0, titleH, sidebarW, H);
-  const float sx = pad;
-  const float sw = sidebarW - 2 * pad;
-  const float halfW = (sw - 8.0f) * 0.5f;
-  const float cardTop = titleH + 10.0f;
-  const float innerX = sx + 12.0f;
-  const float innerW = sw - 24.0f;
-  float cy = cardTop + 32.0f;
+  g->layout.modelOptionsDividerY = 0.0f;
+  g->layout.enhanceHeader = D2D1::RectF(0, 0, 0, 0);
+  g->layout.quickModeHint = D2D1::RectF(0, 0, 0, 0);
+  if (showSidebar) {
+    g->layout.sidebar = D2D1::RectF(0, titleH, sidebarW, H);
+    const float sx = pad;
+    const float sw = sidebarW - 2 * pad;
+    const float cardTop = titleH + 10.0f;
+    const float innerX = sx + 12.0f;
+    const float innerW = sw - 24.0f;
+    float cy = cardTop + 34.0f;
 
-  auto placeCombo = [&](int id) {
-    cy += 17.0f;
-    if (Ctrl* c = findCtrl(id)) {
-      c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+    auto placeCombo = [&](int id) {
+      cy += 17.0f;
+      if (Ctrl* c = findCtrl(id)) {
+        c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+        c->inSidebarScroll = true;
+      }
+      cy += 31.0f + 5.0f;
+    };
+    auto placeEdit = [&](int id) {
+      cy += 17.0f;
+      if (Ctrl* e = findCtrl(id)) {
+        e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+        e->inSidebarScroll = true;
+      }
+      cy += 31.0f + 5.0f;
+    };
+
+    const bool paddleCloud = sourceIsPaddleCloud();
+    const bool tencent = sourceIsTencent();
+    const bool vlm = !tencent && algorithmUsesVlm();
+
+    // 1. Plain-language Recognition Mode selector + 1-line hint
+    placeCombo(kCtrlComboQuickMode);
+    g->layout.quickModeHint = D2D1::RectF(innerX, cy - 2.0f, innerX + innerW, cy + 16.0f);
+    cy += 20.0f;
+
+    // 2. Direct everyday toggles (zero jargon)
+    if (!tencent) {
+      if (Ctrl* c = findCtrl(kCtrlToggleAutoEnhance)) {
+        c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 28.0f);
+        c->inSidebarScroll = true;
+      }
+      cy += 28.0f + 4.0f;
+    }
+    if (Ctrl* c = findCtrl(kCtrlToggleAutoRec)) {
+      c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 28.0f);
       c->inSidebarScroll = true;
     }
-    cy += 31.0f + 5.0f;
-  };
-  const bool paddleCloud = sourceIsPaddleCloud();
-  const bool tencent = sourceIsTencent();
-
-  auto placeEdit = [&](int id) {
-    cy += 17.0f;
-    if (Ctrl* e = findCtrl(id)) {
-      e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
-      e->inSidebarScroll = true;
-    }
-    cy += 31.0f + 5.0f;
-  };
-
-  const bool vlm = !tencent && algorithmUsesVlm();
-  placeCombo(kCtrlComboSource);
-  if (!tencent) placeCombo(kCtrlComboAlgorithm);
-  if (vlm) placeCombo(kCtrlComboVlmDevice);
-  if (!tencent && !vlm) placeCombo(kCtrlComboOcrDevice);
-  if (paddleCloud && !vlm) {
-    placeEdit(kCtrlCloudTokenEdit);
-    if (Ctrl* b = findCtrl(kCtrlCloudTokenSave)) {
-      b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
-      b->inSidebarScroll = true;
-    }
-    cy += 30.0f + 6.0f;
-  }
-  if (tencent) {
-    placeEdit(kCtrlTencentIdEdit);
-    placeEdit(kCtrlTencentKeyEdit);
-    if (Ctrl* b = findCtrl(kCtrlTencentSave)) {
-      b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
-      b->inSidebarScroll = true;
-    }
-    cy += 30.0f + 6.0f;
-  }
-  if (!tencent && !vlm) placeCombo(kCtrlComboStruct);
-  if (!paddleCloud && !tencent && !vlm) {
-    placeCombo(kCtrlComboDet);
-    placeCombo(kCtrlComboRec);
-  }
-
-  // Hairline divider + direct 1-click image-enhancement chips + auto-copy toggle.
-  g->layout.modelOptionsDividerY = cy + 2.0f;
-  cy += 7.0f;
-  g->layout.enhanceHeader = D2D1::RectF(innerX, cy, innerX + innerW - 42.0f, cy + 18.0f);
-  if (Ctrl* clr = findCtrl(kCtrlEnhanceClear)) {
-    clr->rect = D2D1::RectF(innerX + innerW - 38.0f, cy - 1.0f, innerX + innerW + 2.0f, cy + 19.0f);
-    clr->inSidebarScroll = true;
-  }
-  cy += 21.0f;
-  if (!tencent) {
-    const float autoW = 74.0f;
-    const float rowGap = 6.0f;
-    if (Ctrl* au = findCtrl(kCtrlEnhanceAuto)) {
-      au->rect = D2D1::RectF(innerX, cy, innerX + autoW, cy + 29.0f);
-      au->inSidebarScroll = true;
-    }
-    if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
-      pm->rect = D2D1::RectF(innerX + autoW + rowGap, cy, innerX + innerW, cy + 29.0f);
-      pm->inSidebarScroll = true;
-    }
-    cy += 29.0f + 6.0f;
-  }
-  const float chipGap = 5.0f;
-  const float chipH = 24.0f;
-  const float chipW3 = (innerW - 2.0f * chipGap) / 3.0f;
-  for (int i = 0; i < kEnhanceItemCount; ++i) {
-    const int row = i / 3, col = i % 3;
-    if (Ctrl* c = findCtrl(kCtrlEnhanceChipBase + i)) {
-      const float x0 = innerX + (float)col * (chipW3 + chipGap);
-      const float y0 = cy + (float)row * (chipH + chipGap);
-      c->rect = D2D1::RectF(x0, y0, x0 + chipW3, y0 + chipH);
+    cy += 28.0f + 4.0f;
+    if (Ctrl* c = findCtrl(kCtrlToggleAutoCopy)) {
+      c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 28.0f);
       c->inSidebarScroll = true;
     }
-  }
-  cy += 2.0f * chipH + chipGap + 6.0f;
+    cy += 28.0f + 8.0f;
 
-  if (Ctrl* c = findCtrl(kCtrlToggleAutoCopy)) {
-    c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 26.0f);
-    c->inSidebarScroll = true;
-  }
-  cy += 26.0f + 5.0f;
+    // 3. Collapsible Advanced Parameters toggle
+    if (Ctrl* c = findCtrl(kCtrlAdvancedToggle)) {
+      c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+      c->inSidebarScroll = true;
+    }
+    cy += 30.0f + 8.0f;
 
-  if (Ctrl* c = findCtrl(kCtrlResetModels)) {
-    c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 28.0f);
-    c->inSidebarScroll = true;
-  }
-  cy += 28.0f + 8.0f;
+    if (g->advancedExpanded) {
+      placeCombo(kCtrlComboSource);
+      if (!tencent) placeCombo(kCtrlComboAlgorithm);
+      if (vlm) placeCombo(kCtrlComboVlmDevice);
+      if (!tencent && !vlm) placeCombo(kCtrlComboOcrDevice);
+      if (paddleCloud && !vlm) {
+        placeEdit(kCtrlCloudTokenEdit);
+        if (Ctrl* b = findCtrl(kCtrlCloudTokenSave)) {
+          b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+          b->inSidebarScroll = true;
+        }
+        cy += 30.0f + 6.0f;
+      }
+      if (tencent) {
+        placeEdit(kCtrlTencentIdEdit);
+        placeEdit(kCtrlTencentKeyEdit);
+        if (Ctrl* b = findCtrl(kCtrlTencentSave)) {
+          b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+          b->inSidebarScroll = true;
+        }
+        cy += 30.0f + 6.0f;
+      }
+      if (!tencent && !vlm) placeCombo(kCtrlComboStruct);
+      if (!paddleCloud && !tencent && !vlm) {
+        placeCombo(kCtrlComboDet);
+        placeCombo(kCtrlComboRec);
+      }
 
-  // Keep primary action buttons pinned at the bottom of the sidebar; when the window is short,
-  // shrink modelCard to fit above them and let its interior scroll cleanly.
-  const float bottomGroupH = 42.0f + 10.0f + 36.0f + 8.0f + 36.0f;
-  const float maxCardBottom = std::max(cardTop + 96.0f, H - pad - bottomGroupH - 10.0f);
-  const float naturalCardBottom = cy;
-  const float cardBottom = std::min(naturalCardBottom, maxCardBottom);
-  g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cardBottom);
-  g->layout.modelCardViewport = D2D1::RectF(
-      sx + 1.0f, cardTop + 33.0f, sx + sw - 1.0f, std::max(cardTop + 33.0f, cardBottom - 2.0f));
-  g->sidebarMaxScrollY = std::max(0.0f, naturalCardBottom - cardBottom);
-  g->sidebarScrollY = std::clamp(g->sidebarScrollY, 0.0f, g->sidebarMaxScrollY);
-  if (g->sidebarScrollY > 0.0f) {
-    g->layout.modelOptionsDividerY -= g->sidebarScrollY;
-    g->layout.enhanceHeader.top -= g->sidebarScrollY;
-    g->layout.enhanceHeader.bottom -= g->sidebarScrollY;
-    for (Ctrl& c : g->controls) {
-      if (c.inSidebarScroll) {
-        c.rect.top -= g->sidebarScrollY;
-        c.rect.bottom -= g->sidebarScrollY;
+      // Hairline divider + granular image-enhancement controls
+      g->layout.modelOptionsDividerY = cy + 2.0f;
+      cy += 7.0f;
+      g->layout.enhanceHeader = D2D1::RectF(innerX, cy, innerX + innerW - 42.0f, cy + 18.0f);
+      if (Ctrl* clr = findCtrl(kCtrlEnhanceClear)) {
+        clr->rect = D2D1::RectF(innerX + innerW - 38.0f, cy - 1.0f, innerX + innerW + 2.0f, cy + 19.0f);
+        clr->inSidebarScroll = true;
+      }
+      cy += 21.0f;
+      if (!tencent) {
+        const float autoW = 74.0f;
+        const float rowGap = 6.0f;
+        if (Ctrl* au = findCtrl(kCtrlEnhanceAuto)) {
+          au->rect = D2D1::RectF(innerX, cy, innerX + autoW, cy + 29.0f);
+          au->inSidebarScroll = true;
+        }
+        if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
+          pm->rect = D2D1::RectF(innerX + autoW + rowGap, cy, innerX + innerW, cy + 29.0f);
+          pm->inSidebarScroll = true;
+        }
+        cy += 29.0f + 6.0f;
+      }
+      const float chipGap = 5.0f;
+      const float chipH = 24.0f;
+      const float chipW3 = (innerW - 2.0f * chipGap) / 3.0f;
+      for (int i = 0; i < kEnhanceItemCount; ++i) {
+        const int row = i / 3, col = i % 3;
+        if (Ctrl* c = findCtrl(kCtrlEnhanceChipBase + i)) {
+          const float x0 = innerX + (float)col * (chipW3 + chipGap);
+          const float y0 = cy + (float)row * (chipH + chipGap);
+          c->rect = D2D1::RectF(x0, y0, x0 + chipW3, y0 + chipH);
+          c->inSidebarScroll = true;
+        }
+      }
+      cy += 2.0f * chipH + chipGap + 8.0f;
+
+      if (Ctrl* c = findCtrl(kCtrlResetModels)) {
+        c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 28.0f);
+        c->inSidebarScroll = true;
+      }
+      cy += 28.0f + 8.0f;
+    }
+
+    // Keep the primary Start/Cancel action button pinned at the bottom of the sidebar.
+    const float bottomGroupH = 44.0f;
+    const float maxCardBottom = std::max(cardTop + 96.0f, H - pad - bottomGroupH - 12.0f);
+    const float naturalCardBottom = cy;
+    const float cardBottom = std::min(naturalCardBottom, maxCardBottom);
+    g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cardBottom);
+    g->layout.modelCardViewport = D2D1::RectF(
+        sx + 1.0f, cardTop + 33.0f, sx + sw - 1.0f, std::max(cardTop + 33.0f, cardBottom - 2.0f));
+    g->sidebarMaxScrollY = std::max(0.0f, naturalCardBottom - cardBottom);
+    g->sidebarScrollY = std::clamp(g->sidebarScrollY, 0.0f, g->sidebarMaxScrollY);
+    if (g->sidebarScrollY > 0.0f) {
+      g->layout.quickModeHint.top -= g->sidebarScrollY;
+      g->layout.quickModeHint.bottom -= g->sidebarScrollY;
+      g->layout.modelOptionsDividerY -= g->sidebarScrollY;
+      g->layout.enhanceHeader.top -= g->sidebarScrollY;
+      g->layout.enhanceHeader.bottom -= g->sidebarScrollY;
+      for (Ctrl& c : g->controls) {
+        if (c.inSidebarScroll) {
+          c.rect.top -= g->sidebarScrollY;
+          c.rect.bottom -= g->sidebarScrollY;
+        }
       }
     }
-  }
 
-  float by = std::max(cardBottom + 10.0f, H - pad - bottomGroupH);
-  if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 42.0f);
-  by += 42.0f + 10.0f;
-  if (Ctrl* c = findCtrl(kCtrlExportXlsx)) {
-    c->rect = D2D1::RectF(sx, by, sx + halfW, by + 36.0f);
+    float by = std::max(cardBottom + 12.0f, H - pad - bottomGroupH);
+    if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 44.0f);
+  } else {
+    g->layout.sidebar = D2D1::RectF(0, 0, 0, 0);
+    g->layout.modelCard = D2D1::RectF(0, 0, 0, 0);
+    g->layout.modelCardViewport = D2D1::RectF(0, 0, 0, 0);
+    g->sidebarScrollY = 0.0f;
+    g->sidebarMaxScrollY = 0.0f;
   }
-  if (Ctrl* c = findCtrl(kCtrlSendToWps)) {
-    c->rect = D2D1::RectF(sx + halfW + 8.0f, by, sx + sw, by + 36.0f);
-  }
-  by += 36.0f + 8.0f;
-  if (Ctrl* c = findCtrl(kCtrlCopyTable)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 36.0f);
 
   // Columns 2 & 3 workspace (Middle: Image Preview | Right: Result DataGrid)
-  const float rx = sidebarW + 4.0f;
+  const float rx = showSidebar ? (sidebarW + 4.0f) : pad;
   const float rw = std::max(320.0f, W - rx - pad);
   float ry = titleH + 10.0f;
 
@@ -3133,9 +3273,56 @@ void layoutUI() {
   // Column 3 (Right): Result DataGrid Card
   const float rightL = midR + splitterW;
   const float rightR = rx + rw;
+  const bool showResultFooter = !g->busy && !g->grid.empty();
+  const float footerH = showResultFooter ? 52.0f : 0.0f;
   g->layout.tableCard = D2D1::RectF(rightL, ry, rightR, botY);
   g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
-  g->layout.tableBody = D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f);
+  g->layout.tableBody =
+      D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f - footerH);
+  if (showResultFooter) {
+    g->layout.tableFooter = D2D1::RectF(rightL + 1.0f, botY - 1.0f - footerH, rightR - 1.0f, botY - 1.0f);
+    const float fy1 = g->layout.tableFooter.top + 8.0f;
+    const float fy2 = g->layout.tableFooter.bottom - 8.0f;
+    const float fGap = 8.0f;
+    const float availW = std::max(120.0f, (rightR - rightL) - 24.0f);
+    const bool compactFooter = (availW < 340.0f);
+    const float copyW = compactFooter ? 88.0f : 108.0f;
+    const float exportW = compactFooter ? 88.0f : 108.0f;
+    const float wpsW = compactFooter ? 82.0f : 100.0f;
+    float fx = rightR - 12.0f;
+    if (Ctrl* c = findCtrl(kCtrlSendToWps)) {
+      c->rect = D2D1::RectF(fx - wpsW, fy1, fx, fy2);
+      fx -= (wpsW + fGap);
+    }
+    if (Ctrl* c = findCtrl(kCtrlExportXlsx)) {
+      c->rect = D2D1::RectF(fx - exportW, fy1, fx, fy2);
+      fx -= (exportW + fGap);
+    }
+    if (Ctrl* c = findCtrl(kCtrlCopyTable)) {
+      c->rect = D2D1::RectF(fx - copyW, fy1, fx, fy2);
+      fx -= (copyW + fGap);
+    }
+    if (!showSidebar) {
+      if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) {
+        const float reW = std::min(96.0f, std::max(64.0f, fx - (rightL + 12.0f)));
+        c->rect = D2D1::RectF(rightL + 12.0f, fy1, rightL + 12.0f + reW, fy2);
+      }
+    }
+  } else {
+    g->layout.tableFooter = D2D1::RectF(0, 0, 0, 0);
+    const float bcx = (g->layout.tableBody.left + g->layout.tableBody.right) * 0.5f;
+    const float bcy = (g->layout.tableBody.top + g->layout.tableBody.bottom) * 0.5f;
+    if (!g->busy && hasImg) {
+      if (Ctrl* rn = findCtrl(kCtrlResultRunNow)) {
+        const float btnW = std::min(200.0f, std::max(130.0f, (rightR - rightL) - 64.0f));
+        rn->rect = D2D1::RectF(bcx - btnW * 0.5f, bcy + 26.0f, bcx + btnW * 0.5f, bcy + 66.0f);
+      }
+    } else if (g->busy && !showSidebar) {
+      if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) {
+        c->rect = D2D1::RectF(bcx - 68.0f, bcy + 68.0f, bcx + 68.0f, bcy + 102.0f);
+      }
+    }
+  }
   {
     float tx = rightR - 10.0f;
     const float ty1 = ry + 8.0f, ty2 = ry + cardHdrH - 8.0f;
@@ -5136,8 +5323,9 @@ void paintTitleBar() {
 
   if (!g->imagePath.empty()) {
     std::wstring fname = fileNameFromPath(g->imagePath);
-    float leftEdgeOfIcons = g->layout.capMin.left - 196.0f;
-    if (Ctrl* sc = findCtrl(kCtrlSettings)) leftEdgeOfIcons = sc->rect.left - 12.0f;
+    float leftEdgeOfIcons = g->layout.capMin.left - 232.0f;
+    if (Ctrl* sb = findCtrl(kCtrlSidebarToggle)) leftEdgeOfIcons = sb->rect.left - 12.0f;
+    else if (Ctrl* sc = findCtrl(kCtrlSettings)) leftEdgeOfIcons = sc->rect.left - 12.0f;
     if (leftEdgeOfIcons > 210.0f) {
       float measured = textWidth(fname, g->fmtCaption);
       float pillW = std::min(leftEdgeOfIcons - 168.0f, std::max(56.0f, measured + 22.0f));
@@ -5194,9 +5382,10 @@ void paintTitleBar() {
 void paintSidebarSurface() {
   const D2D1_RECT_F& mc = g->layout.modelCard;
   const D2D1_RECT_F& vp = g->layout.modelCardViewport;
+  if (mc.right <= mc.left || mc.bottom <= mc.top) return;
   fillRound(mc, kRadiusCard, g->theme.cardFill);
   strokeRound(mc, kRadiusCard, 1.0f, g->theme.cardStroke);
-  drawText(L"识别配置", g->fmtSection,
+  drawText(L"快捷设置", g->fmtSection,
            D2D1::RectF(mc.left + 12.0f, mc.top + 7.0f, mc.right - 12.0f, mc.top + 30.0f),
            g->theme.textPrimary);
   setBrush(g->theme.divider);
@@ -5204,15 +5393,23 @@ void paintSidebarSurface() {
                   D2D1::Point2F(mc.right - 12.0f, mc.top + 32.0f), g->brush, 1.0f);
   if (vp.bottom > vp.top) {
     g->dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    if (g->layout.modelOptionsDividerY > vp.top && g->layout.modelOptionsDividerY < vp.bottom) {
-      setBrush(g->theme.divider);
-      g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, g->layout.modelOptionsDividerY),
-                      D2D1::Point2F(mc.right - 12.0f, g->layout.modelOptionsDividerY), g->brush,
-                      1.0f);
+    if (g->layout.quickModeHint.bottom > vp.top && g->layout.quickModeHint.top < vp.bottom) {
+      if (Ctrl* qm = findCtrl(kCtrlComboQuickMode)) {
+        drawText(quickModeHintText(qm->sel), g->fmtCaption, g->layout.quickModeHint,
+                 g->theme.textTertiary);
+      }
     }
-    if (g->layout.enhanceHeader.bottom > vp.top && g->layout.enhanceHeader.top < vp.bottom) {
-      drawText(L"图像增强", g->fmtCaption, g->layout.enhanceHeader,
-               sourceIsTencent() ? g->theme.textDisabled : g->theme.textSecondary);
+    if (g->advancedExpanded) {
+      if (g->layout.modelOptionsDividerY > vp.top && g->layout.modelOptionsDividerY < vp.bottom) {
+        setBrush(g->theme.divider);
+        g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, g->layout.modelOptionsDividerY),
+                        D2D1::Point2F(mc.right - 12.0f, g->layout.modelOptionsDividerY), g->brush,
+                        1.0f);
+      }
+      if (g->layout.enhanceHeader.bottom > vp.top && g->layout.enhanceHeader.top < vp.bottom) {
+        drawText(L"图像增强", g->fmtCaption, g->layout.enhanceHeader,
+                 sourceIsTencent() ? g->theme.textDisabled : g->theme.textSecondary);
+      }
     }
     g->dc->PopAxisAlignedClip();
   }
@@ -5867,7 +6064,7 @@ void paintTableCard() {
     }
 
     if (toolbarLeft - (nextX + 4.0f) > 100.0f) {
-      drawText(L"双击复制 · Ctrl+滚轮缩放 · Shift+滚轮横滚", g->fmtCaption,
+      drawText(L"双击编辑 · 右键更多 · Ctrl+C 复制", g->fmtCaption,
                D2D1::RectF(nextX + 2.0f, hdr.top, toolbarLeft, hdr.bottom),
                g->theme.textTertiary);
     }
@@ -5898,7 +6095,56 @@ void paintTableCard() {
   }
 
   if (g->grid.empty()) {
-    drawText(L"识别结果将显示在这里", g->fmtBodyCenter, body, g->theme.textTertiary);
+    const float bcx = (body.left + body.right) * 0.5f;
+    const float bcy = (body.top + body.bottom) * 0.5f;
+    const float bw = std::max(0.0f, body.right - body.left);
+    if (!g->imagePath.empty()) {
+      const float cardW = std::min(300.0f, std::max(180.0f, bw - 32.0f));
+      D2D1_RECT_F rc = D2D1::RectF(bcx - cardW * 0.5f, bcy - 92.0f, bcx + cardW * 0.5f, bcy + 88.0f);
+      fillRound(rc, 12.0f, g->theme.cardFillSecondary);
+      strokeRound(rc, 12.0f, 1.0f, g->theme.cardStroke);
+      fillRound(D2D1::RectF(bcx - 21.0f, bcy - 72.0f, bcx + 21.0f, bcy - 30.0f), 21.0f,
+                g->theme.accentSubtle);
+      drawIcon(IconKind::Spreadsheet, bcx, bcy - 51.0f, 19.0f, g->theme.accent);
+      drawText(L"文件已就绪，点击开始识别", g->fmtBodyCenter,
+               D2D1::RectF(rc.left + 12.0f, bcy - 22.0f, rc.right - 12.0f, bcy),
+               g->theme.textPrimary);
+      std::wstring sub =
+          (g->pdfPageCount > 1)
+              ? (L"共 " + std::to_wstring(g->pdfPageCount) + L" 页，可在左侧选择页码范围")
+              : L"完成后可直接编辑、复制或导出 Excel";
+      drawText(sub, g->fmtCaptionWrapCenter,
+               D2D1::RectF(rc.left + 12.0f, bcy + 1.0f, rc.right - 12.0f, bcy + 20.0f),
+               g->theme.textTertiary);
+    } else {
+      const float cardW = std::min(316.0f, std::max(200.0f, bw - 32.0f));
+      D2D1_RECT_F rc = D2D1::RectF(bcx - cardW * 0.5f, bcy - 96.0f, bcx + cardW * 0.5f, bcy + 96.0f);
+      fillRound(rc, 12.0f, g->theme.cardFillSecondary);
+      strokeRound(rc, 12.0f, 1.0f, g->theme.cardStroke);
+      drawText(L"三步把图片 / PDF 转为 Excel", g->fmtBodyStrong,
+               D2D1::RectF(rc.left + 18.0f, rc.top + 18.0f, rc.right - 18.0f, rc.top + 40.0f),
+               g->theme.textPrimary);
+      const wchar_t* steps[3] = {
+          L"① 拖入文件，或按 Ctrl+V 粘贴截图",
+          L"② 点击「开始识别」（或开启自动识别）",
+          L"③ 一键复制表格、导出 Excel 或写入 WPS",
+      };
+      for (int i = 0; i < 3; ++i) {
+        float sy = rc.top + 52.0f + i * 32.0f;
+        drawText(steps[i], g->fmtBody,
+                 D2D1::RectF(rc.left + 18.0f, sy, rc.right - 18.0f, sy + 24.0f),
+                 g->theme.textSecondary);
+      }
+      if (!g->shortcuts[kScGlobalClipboard].empty()) {
+        std::wstring hk =
+            L"任意软件中按 " +
+            hotkeyToString(g->shortcuts[kScGlobalClipboard].mods, g->shortcuts[kScGlobalClipboard].vk) +
+            L" 直接识别剪贴板";
+        drawText(hk, g->fmtCaption,
+                 D2D1::RectF(rc.left + 18.0f, rc.bottom - 34.0f, rc.right - 18.0f, rc.bottom - 12.0f),
+                 g->theme.accent);
+      }
+    }
     return;
   }
 
@@ -6126,6 +6372,27 @@ void paintTableCard() {
     g->hThumbRect = D2D1::RectF(thumbX, cy - h * 0.5f, thumbX + thumbW, cy + h * 0.5f);
     fillRound(g->hThumbRect, h * 0.5f,
               (g->hThumbHot || g->hThumbDown) ? g->theme.scrollThumbHover : g->theme.scrollThumb);
+  }
+
+  // 6) Contextual Result Action Bar docked at the bottom of the Result Card
+  const D2D1_RECT_F& ftr = g->layout.tableFooter;
+  if (ftr.bottom > ftr.top) {
+    setBrush(g->theme.cardFillSecondary);
+    g->dc->FillRectangle(ftr, g->brush);
+    setBrush(g->theme.divider);
+    g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, ftr.top),
+                    D2D1::Point2F(card.right - 1.0f, ftr.top), g->brush, 1.0f);
+    if (!g->sidebarCollapsed) {
+      float hintRight = ftr.right - 12.0f;
+      if (Ctrl* cp = findCtrl(kCtrlCopyTable); cp && cp->visible) {
+        hintRight = std::min(hintRight, cp->rect.left - 10.0f);
+      }
+      if (hintRight - (ftr.left + 14.0f) >= 96.0f) {
+        drawText(L"双击单元格可修改内容", g->fmtCaption,
+                 D2D1::RectF(ftr.left + 14.0f, ftr.top, hintRight, ftr.bottom),
+                 g->theme.textTertiary);
+      }
+    }
   }
 }
 
@@ -8213,6 +8480,8 @@ void loadHotkeySettings() {
   if (readDword(kPdfMergePagesValue, v)) g->pdfOpts.mergePages = (v != 0);
   if (readDword(kPdfStripPageNoiseValue, v)) g->pdfOpts.stripPageNoise = (v != 0);
   if (readDword(kPdfDpiValue, v) && v >= 72 && v <= 400) g->pdfOpts.dpi = (int)v;
+  if (readDword(kSidebarCollapsedValue, v)) g->sidebarCollapsed = (v != 0);
+  if (readDword(kAdvancedExpandedValue, v)) g->advancedExpanded = (v != 0);
   RegCloseKey(key);
 }
 
@@ -8252,6 +8521,8 @@ void saveHotkeySettings() {
   writeDword(kPdfMergePagesValue, g->pdfOpts.mergePages ? 1 : 0);
   writeDword(kPdfStripPageNoiseValue, g->pdfOpts.stripPageNoise ? 1 : 0);
   writeDword(kPdfDpiValue, (DWORD)std::clamp(g->pdfOpts.dpi, 72, 400));
+  writeDword(kSidebarCollapsedValue, g->sidebarCollapsed ? 1 : 0);
+  writeDword(kAdvancedExpandedValue, g->advancedExpanded ? 1 : 0);
   // Remove legacy toggle values so the granular settings are the sole source of truth.
   RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
   RegDeleteValueW(key, kLegacyEnhanceValue);
@@ -9386,6 +9657,94 @@ void triggerClipboardToTable() {
 // ---------------------------------------------------------------------------
 // Commands & Interactions
 // ---------------------------------------------------------------------------
+void editTableCell(int r, int c) {
+  if (!g || g->busy || r < 0 || r >= (int)g->grid.size() || c < 0) return;
+  tr::CellSpan sp = gridSpanAt(r, c);
+  if (sp.anchorRow >= 0 && sp.anchorCol >= 0) {
+    r = sp.anchorRow;
+    c = sp.anchorCol;
+  }
+  if (r < 0 || r >= (int)g->grid.size() || c < 0 || c >= (int)g->grid[r].size()) return;
+  g->selRow = r;
+  g->selCol = c;
+  std::wstring coord = excelColNameW(c) + std::to_wstring(r + 1);
+  std::wstring edited;
+  if (!runInputModal(g->hwnd, IconKind::Spreadsheet, L"编辑单元格 " + coord,
+                     L"直接修改文字内容，确认后复制、导出 Excel 与写入 WPS 将自动同步：",
+                     L"留空则清空单元格内容", utf8ToWide(g->grid[r][c]), L"", L"保存修改", L"取消",
+                     false, false, false, 0, 0, &edited)) {
+    return;
+  }
+  std::string utf8 = wideToUtf8(edited);
+  g->grid[r][c] = utf8;
+  if (g->activeTable >= 0 && g->activeTable < (int)g->tables.size()) {
+    auto& tblGrid = g->tables[(size_t)g->activeTable].grid;
+    if (r < (int)tblGrid.size() && c < (int)tblGrid[r].size()) tblGrid[r][c] = utf8;
+  }
+  recomputeColumnWidths();
+  setInfoBar(InfoSeverity::Success, L"已修改单元格 " + coord + L"，复制与导出将使用新内容。");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void copyTableRow(int r) {
+  if (!g || r < 0 || r >= (int)g->grid.size()) return;
+  std::wstring line;
+  const auto& row = g->grid[r];
+  for (size_t c = 0; c < row.size(); ++c) {
+    if (c > 0) line += L"\t";
+    std::wstring cell = utf8ToWide(row[c]);
+    for (wchar_t& ch : cell) {
+      if (ch == L'\t' || ch == L'\r' || ch == L'\n') ch = L' ';
+    }
+    line += cell;
+  }
+  if (copyTextToClipboard(line)) {
+    setInfoBar(InfoSeverity::Success, L"已复制第 " + std::to_wstring(r + 1) + L" 行，可直接粘贴到 Excel / WPS。");
+  } else {
+    setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
+  }
+}
+
+void copyTableCol(int c) {
+  if (!g || c < 0 || g->grid.empty()) return;
+  std::wstring text;
+  for (size_t r = 0; r < g->grid.size(); ++r) {
+    if (r > 0) text += L"\r\n";
+    if (c < (int)g->grid[r].size()) {
+      std::wstring cell = utf8ToWide(g->grid[r][c]);
+      for (wchar_t& ch : cell) {
+        if (ch == L'\r' || ch == L'\n') ch = L' ';
+      }
+      text += cell;
+    }
+  }
+  if (copyTextToClipboard(text)) {
+    setInfoBar(InfoSeverity::Success, L"已复制第 " + excelColNameW(c) + L" 列，可直接粘贴到 Excel / WPS。");
+  } else {
+    setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
+  }
+}
+
+void showTableCellContextMenu(int r, int c, POINT screenPt) {
+  if (!g || !g->hwnd || g->busy || g->grid.empty()) return;
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+  const std::wstring coord = excelColNameW(c) + std::to_wstring(r + 1);
+  AppendMenuW(menu, MF_STRING, kCellMenuEdit, (L"编辑单元格 " + coord + L"\tF2 / 双击").c_str());
+  AppendMenuW(menu, MF_STRING, kCellMenuCopyCell, L"复制单元格\tCtrl+C");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCellMenuCopyRow,
+              (L"复制第 " + std::to_wstring(r + 1) + L" 行").c_str());
+  AppendMenuW(menu, MF_STRING, kCellMenuCopyCol, (L"复制第 " + excelColNameW(c) + L" 列").c_str());
+  AppendMenuW(menu, MF_STRING, kCellMenuCopyTable, L"复制整张表格");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCellMenuExportXlsx, L"导出为 Excel (.xlsx)\tCtrl+S");
+  applyWin32DarkMenuTheme(g->dark);
+  SetForegroundWindow(g->hwnd);
+  TrackPopupMenu(menu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, g->hwnd, nullptr);
+  DestroyMenu(menu);
+}
+
 void onCommand(int id) {
   switch (id) {
     case kCtrlOpenImage:
@@ -9448,6 +9807,30 @@ void onCommand(int id) {
     case kCtrlRunOrCancel:
       if (g->busy) cancelRecognition();
       else startRecognition();
+      break;
+    case kCtrlResultRunNow:
+      if (!g->busy && !g->imagePath.empty()) startRecognition();
+      break;
+    case kCtrlSidebarToggle:
+      g->sidebarCollapsed = !g->sidebarCollapsed;
+      g->openCombo = -1;
+      saveHotkeySettings();
+      syncControlStates();
+      layoutUI();
+      break;
+    case kCtrlAdvancedToggle:
+      g->advancedExpanded = !g->advancedExpanded;
+      g->openCombo = -1;
+      g->sidebarScrollY = 0.0f;
+      saveHotkeySettings();
+      syncControlStates();
+      layoutUI();
+      break;
+    case kCtrlToggleAutoEnhance:
+      toggleAutoPreprocess();
+      break;
+    case kCtrlToggleAutoRec:
+      toggleAutoRecognize();
       break;
     case kCtrlExportXlsx:
       exportXlsxDialog();
@@ -9629,6 +10012,54 @@ void onSelectComboItem(int comboIdx, int item) {
   Ctrl& c = g->controls[comboIdx];
   if (item < 0 || item >= c.itemCount) return;
   c.sel = item;
+  if (c.id == kCtrlComboQuickMode) {
+    const std::wstring dir = c.items[item].dir;
+    if (dir == L"cloud") {
+      if (Ctrl* src = findCtrl(kCtrlComboSource); src && src->itemCount > 1) {
+        if (src->items[src->sel].dir == L"local") {
+          int pick = 1;
+          for (int i = 0; i < src->itemCount; ++i) {
+            if (src->items[i].dir == L"tencent-v3") {
+              pick = i;
+              break;
+            }
+          }
+          src->sel = pick;
+        }
+      }
+      g->advancedExpanded = true;
+      saveHotkeySettings();
+      syncControlStates();
+      layoutUI();
+      setInfoBar(InfoSeverity::Info, L"已切换至云端识别，请在左侧「高级参数」中选择服务商并填写密钥。");
+      InvalidateRect(g->hwnd, nullptr, FALSE);
+      return;
+    }
+    if (Ctrl* src = findCtrl(kCtrlComboSource)) {
+      for (int i = 0; i < src->itemCount; ++i) {
+        if (src->items[i].dir == L"local") {
+          src->sel = i;
+          break;
+        }
+      }
+    }
+    if (Ctrl* alg = findCtrl(kCtrlComboAlgorithm)) {
+      for (int i = 0; i < alg->itemCount; ++i) {
+        if (alg->items[i].dir == dir) {
+          alg->sel = i;
+          break;
+        }
+      }
+    }
+    g->tableAlgorithm = dirToAlgorithm(dir);
+    saveHotkeySettings();
+    syncControlStates();
+    layoutUI();
+    setInfoBar(InfoSeverity::Info, L"已切换为「" + std::wstring(c.items[item].label) + L"」：" +
+                                       quickModeHintText(item));
+    InvalidateRect(g->hwnd, nullptr, FALSE);
+    return;
+  }
   if (c.id == kCtrlComboSource) {
     const std::wstring dir = c.items[item].dir;
     const bool tencent = dir.rfind(L"tencent-", 0) == 0;
@@ -9888,6 +10319,30 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kTrayMenuExit:
           requestExit();
           return 0;
+        case kCellMenuEdit:
+          if (g->selRow >= 0 && g->selCol >= 0) editTableCell(g->selRow, g->selCol);
+          return 0;
+        case kCellMenuCopyCell:
+          if (g->selRow >= 0 && g->selRow < (int)g->grid.size() && g->selCol >= 0 &&
+              g->selCol < (int)g->grid[g->selRow].size()) {
+            std::wstring text = utf8ToWide(g->grid[g->selRow][g->selCol]);
+            if (text.empty()) setInfoBar(InfoSeverity::Info, L"该单元格为空。");
+            else if (copyTextToClipboard(text)) setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + text);
+            else setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
+          }
+          return 0;
+        case kCellMenuCopyRow:
+          if (g->selRow >= 0) copyTableRow(g->selRow);
+          return 0;
+        case kCellMenuCopyCol:
+          if (g->selCol >= 0) copyTableCol(g->selCol);
+          return 0;
+        case kCellMenuCopyTable:
+          copyTableAsTsv();
+          return 0;
+        case kCellMenuExportXlsx:
+          exportXlsxDialog();
+          return 0;
       }
       break;
 
@@ -9978,7 +10433,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (cap == 2) return HTMAXBUTTON;
       if (cap != 0) return HTCLIENT;
 
-      for (int id : {kCtrlAbout, kCtrlCheckUpdate, kCtrlSettings, kCtrlPinToggle, kCtrlThemeToggle}) {
+      for (int id : {kCtrlAbout, kCtrlCheckUpdate, kCtrlSettings, kCtrlSidebarToggle,
+                     kCtrlPinToggle, kCtrlThemeToggle}) {
         if (Ctrl* c = findCtrl(id)) {
           if (ptInRect(c->rect, dp.x, dp.y)) return HTCLIENT;
         }
@@ -10513,13 +10969,25 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       int r = -1, c = -1;
       if (hitTableCell(dp.x, dp.y, r, c) && c < (int)g->grid[r].size()) {
-        std::wstring cellText = utf8ToWide(g->grid[r][c]);
-        if (cellText.empty())
-          setInfoBar(InfoSeverity::Info, L"该单元格为空。");
-        else if (copyTextToClipboard(cellText))
-          setInfoBar(InfoSeverity::Success, L"已复制单元格内容：" + cellText);
-        else
-          setInfoBar(InfoSeverity::Error, L"复制失败：无法访问剪贴板。");
+        editTableCell(r, c);
+        return 0;
+      }
+      return 0;
+    }
+
+    case WM_RBUTTONUP: {
+      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
+        return 0;
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      D2D1_POINT_2F dp = clientPxToDip(pt);
+      int r = -1, c = -1;
+      if (!g->busy && hitTableCell(dp.x, dp.y, r, c)) {
+        g->selRow = r;
+        g->selCol = c;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        POINT screenPt = pt;
+        ClientToScreen(hwnd, &screenPt);
+        showTableCellContextMenu(r, c, screenPt);
         return 0;
       }
       return 0;
@@ -11190,6 +11658,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
       }
       if (!g->busy && !g->grid.empty()) {
+        if (mods == 0 && (vk == VK_F2 || vk == VK_RETURN) && g->selRow >= 0 && g->selCol >= 0) {
+          editTableCell(g->selRow, g->selCol);
+          return 0;
+        }
         if ((mods == MOD_CONTROL || mods == (MOD_CONTROL | MOD_SHIFT)) &&
             (vk == VK_OEM_PLUS || vk == VK_ADD)) {
           onCommand(kCtrlTableZoomIn);
@@ -11452,7 +11924,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                    std::to_wstring(g->tables.size()) + L" 张表；当前 " +
                                    std::to_wstring(g->grid.size()) + L" 行 × " +
                                    std::to_wstring(g->colWidths.size()) +
-                                   L" 列，已自动复制表格 (TSV)。";
+                                   L" 列，已自动复制，可直接 Ctrl+V 粘贴到 Excel / WPS。";
             setInfoBar(InfoSeverity::Success, doneMsg);
           }
         } else {
