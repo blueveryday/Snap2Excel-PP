@@ -60,7 +60,6 @@ struct AppConfig {
   int version = 0;
   std::string githubOwner;
   std::string githubRepo;
-  std::vector<std::string> updateAssets;
   std::string softwareManifest;  // release asset describing the exe/dll package
   std::vector<Choice> structure, det, rec, ocrSources, tableAlgorithms;
   std::string auxTableCls, auxCellWired, auxCellWireless;
@@ -99,16 +98,6 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
 bool ensureVlmModels(const VlmCatalog& vlm, const std::wstring& modelsDir,
                      const FetchProgress& progress, const std::atomic<bool>* cancel,
                      std::wstring& error);
-
-// Check the repo's latest GitHub Release for config.json / models.json assets newer than
-// the given versions and save them next to the exe. `error` receives a short Chinese
-// reason when a download/validation/write fails; it stays empty when everything is simply
-// up to date (or when `cancel` stopped the check). Returns whether anything was written.
-bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
-                             const std::vector<std::string>& assets,
-                             int currentConfigVersion, int currentModelsVersion,
-                             const std::wstring& dir, const std::atomic<bool>* cancel,
-                             bool& updated, std::wstring& error);
 
 // Distribution variants produced by scripts/package_release.py.
 enum class PackageVariant {

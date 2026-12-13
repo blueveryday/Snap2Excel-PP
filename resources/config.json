@@ -3,7 +3,6 @@
   "github": {
     "owner": "x500x",
     "repo": "Snap2Excel-PP",
-    "assets": ["config.json", "models.json"],
     "software": { "manifest": "update.json" }
   },
   "table_algorithms": [

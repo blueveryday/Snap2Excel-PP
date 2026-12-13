@@ -14,8 +14,6 @@
     "Snap2Excel-PP-win64-cuda-full.zip": "完整 CUDA 包（主包 + VLM GPU + OCR GPU）",
     "Snap2Excel-PP-win64-cuda-full.7z": "完整 CUDA 包（7z 压缩，主包 + VLM GPU + OCR GPU）",
     "update.json": "软件本体自动更新清单（版本号、包名与 SHA-256）",
-    "config.json": "模型下拉选项与 OCR 通道配置清单",
-    "models.json": "本地模型下载地址、体积与 SHA-256 校验清单",
   };
 
   const CUDA_VARIANTS = [
@@ -30,8 +28,6 @@
     { name: "Snap2Excel-PP-cuda-ocr.zip", size: 0 },
     { name: "Snap2Excel-PP-win64-cuda-full.zip", size: 0 },
     { name: "update.json", size: 146 },
-    { name: "config.json", size: 2209 },
-    { name: "models.json", size: 7752 },
   ];
 
   const state = {

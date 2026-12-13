@@ -71,7 +71,7 @@ fi
 
 ASSETS_JSON=""
 if [ "${FETCHED}" = "true" ]; then
-  for name in "${ZIP_NAME}" update.json config.json models.json \
+  for name in "${ZIP_NAME}" update.json \
       Snap2Excel-PP-cuda-vlm.zip Snap2Excel-PP-cuda-ocr.zip \
       Snap2Excel-PP-win64-cuda-full.zip Snap2Excel-PP-win64-cuda-full.7z; do
     size="$(asset_size "${name}")"

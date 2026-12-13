@@ -694,17 +694,12 @@ bool parseAppConfigJson(const std::string& text, AppConfig& out) {
     const auto& gh = j["github"];
     c.githubOwner = gh.value("owner", std::string());
     c.githubRepo = gh.value("repo", std::string());
-    if (!gh.contains("assets") || !gh["assets"].is_array()) return false;
-    for (const auto& a : gh["assets"])
-      if (a.is_string()) c.updateAssets.push_back(a.get<std::string>());
     c.softwareManifest = "update.json";
     if (gh.contains("software") && gh["software"].is_object()) {
       const std::string m = gh["software"].value("manifest", std::string());
       if (!m.empty()) c.softwareManifest = m;
     }
-    if (c.version <= 0 || c.githubOwner.empty() || c.githubRepo.empty() ||
-        c.updateAssets.empty())
-      return false;
+    if (c.version <= 0 || c.githubOwner.empty() || c.githubRepo.empty()) return false;
     if (!j.contains("structure") || !parseChoiceList(j["structure"], c.structure, false))
       return false;
     if (!j.contains("det") || !parseChoiceList(j["det"], c.det, false)) return false;
@@ -839,65 +834,6 @@ bool loadModelCatalog(ModelCatalog& out) {
     return true;
   }
   return false;
-}
-
-bool updateConfigFromRelease(const std::string& owner, const std::string& repo,
-                             const std::vector<std::string>& assets, int currentConfigVersion,
-                             int currentModelsVersion, const std::wstring& dir,
-                             const std::atomic<bool>* cancel, bool& updated,
-                             std::wstring& error) {
-  updated = false;
-  error.clear();
-  if (owner.empty() || repo.empty()) return false;
-
-  for (const std::string& asset : assets) {
-    if (cancel && cancel->load()) break;
-    const std::wstring wAsset = widen(asset);
-    const std::wstring url = L"https://github.com/" + widen(owner) + L"/" + widen(repo) +
-                             L"/releases/latest/download/" + wAsset;
-    const std::wstring tmp = dir + L"\\" + wAsset + L".tmp";
-
-    std::wstring dlError;
-    if (!httpDownloadAccelerated(url, tmp, cancel, nullptr, dlError, /*quick=*/true)) {
-      DeleteFileW(tmp.c_str());
-      if (cancel && cancel->load()) break;
-      error = L"下载 " + wAsset + L" 失败：" + (dlError.empty() ? L"网络错误" : dlError);
-      continue;
-    }
-    std::string text;
-    const bool readOk = readFileText(tmp, text);
-    DeleteFileW(tmp.c_str());  // the temp copy is only an intermediate
-    if (!readOk) {
-      error = L"读取 " + wAsset + L" 失败";
-      continue;
-    }
-
-    // Validate against the expected schema and compare versions.
-    int remoteVersion = 0;
-    bool valid = false;
-    if (asset == "config.json") {
-      AppConfig c;
-      valid = parseAppConfigJson(text, c);
-      remoteVersion = c.version;
-    } else if (asset == "models.json") {
-      ModelCatalog c;
-      valid = parseModelCatalogJson(text, c);
-      remoteVersion = c.version;
-    } else {
-      continue;  // not a config asset; nothing to validate or install
-    }
-    const int current = (asset == "config.json") ? currentConfigVersion : currentModelsVersion;
-
-    if (!valid) {
-      error = L"更新清单格式无效：" + wAsset;
-    } else if (remoteVersion > current) {
-      if (writeFileAtomic(dir + L"\\" + wAsset, text))
-        updated = true;
-      else
-        error = L"写入 " + wAsset + L" 失败（磁盘/权限？）";
-    }
-  }
-  return updated;
 }
 
 int compareVersions(const std::string& a, const std::string& b) {

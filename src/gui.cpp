@@ -1229,13 +1229,12 @@ struct AppState {
   tr::ModelDirs cachedDirs;
   std::mutex recMutex;
 
-  // GitHub config & software update worker + interactive update dialog state.
+  // GitHub software update worker + interactive update dialog state.
   std::thread updater;
   std::atomic<bool> updateCancel{false};
   bool updateChecking = false;
   bool updateDownloading = false;
   bool updateManualCheck = false;
-  bool updateConfigUpdated = false;
   bool relaunchAfterUpdate = false;
   bool updateDialogOpen = false;
   UpdateDialogPhase updatePhase = UpdateDialogPhase::Idle;
@@ -7143,10 +7142,9 @@ void paintUpdateDialog() {
              g->theme.textPrimary);
     const wchar_t* sub = L"更新源：GitHub Releases";
     if (g->updatePhase == UpdateDialogPhase::Checking) {
-      sub = L"正在连接 GitHub Releases 检查最新版本与模型配置…";
+      sub = L"正在连接 GitHub Releases 检查最新版本…";
     } else if (g->updatePhase == UpdateDialogPhase::UpToDate) {
-      sub = g->updateConfigUpdated ? L"已是最新主程序，模型配置已同步更新（重启后生效）"
-                                   : L"当前运行的是最新正式版本，无需更新";
+      sub = L"当前运行的是最新正式版本，无需更新";
     } else if (g->updatePhase == UpdateDialogPhase::Error) {
       sub = L"本次检查或下载未能完成，可重试或前往 GitHub 手动下载";
     }
@@ -8834,7 +8832,6 @@ void updateTrayTooltip() {
 
 struct UpdateCheckOutcome {
   bool manual = false;
-  bool configUpdated = false;
   bool hasSoftwareUpdate = false;
   tr::SoftwareUpdateInfo softwareInfo;
   std::wstring error;  // why the check failed (empty = genuinely up to date)
@@ -8943,16 +8940,13 @@ void startUpdateCheck(bool manual) {
 
   const std::string owner = g_config.githubOwner;
   const std::string repo = g_config.githubRepo;
-  const std::vector<std::string> assets = g_config.updateAssets;
-  const int configVersion = g->startupConfigVersion > 0 ? g->startupConfigVersion : g_config.version;
-  const int modelsVersion = g->startupModelsVersion;
   const std::wstring appDir = tr::exeDir();
   const std::string softwareManifest = g_config.softwareManifest;
   const std::string appVersion = APP_VERSION_STRING;
   const HWND targetHwnd = g->hwnd;
 
-  g->updater = std::thread([owner, repo, assets, configVersion, modelsVersion, softwareManifest,
-                            appVersion, appDir, manual, targetHwnd]() {
+  g->updater = std::thread([owner, repo, softwareManifest, appVersion, appDir, manual,
+                            targetHwnd]() {
     auto* outcome = new UpdateCheckOutcome();
     outcome->manual = manual;
 
@@ -8974,17 +8968,6 @@ void startUpdateCheck(bool manual) {
         outcome->hasSoftwareUpdate = true;
         outcome->softwareInfo = std::move(info);
       }
-    }
-
-    // Refresh config.json / models.json opportunistically; do not let an optional config
-    // fetch error override a successful software check or mask a software check failure.
-    bool updated = false;
-    std::wstring configError;
-    if (!g->updateCancel.load() &&
-        tr::updateConfigFromRelease(owner, repo, assets, configVersion, modelsVersion, appDir,
-                                    &g->updateCancel, updated, configError) &&
-        updated) {
-      outcome->configUpdated = true;
     }
 
     if (!outcome->hasSoftwareUpdate && !checkError.empty()) {
@@ -12032,17 +12015,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       std::unique_ptr<UpdateCheckOutcome> outcome(reinterpret_cast<UpdateCheckOutcome*>(lParam));
       g->updateChecking = false;
       const bool manual = outcome ? outcome->manual : false;
-      const bool cfgUpdated = outcome ? outcome->configUpdated : false;
       const bool hasSoftwareUpdate = outcome ? outcome->hasSoftwareUpdate : false;
       tr::SoftwareUpdateInfo info = outcome ? outcome->softwareInfo : tr::SoftwareUpdateInfo{};
       const std::wstring checkError = outcome ? outcome->error : L"";
-      if (cfgUpdated) {
-        g->updateConfigUpdated = true;
-        tr::AppConfig latestCfg;
-        if (tr::loadAppConfig(latestCfg)) g->startupConfigVersion = latestCfg.version;
-        tr::ModelCatalog latestCat;
-        if (tr::loadModelCatalog(latestCat)) g->startupModelsVersion = latestCat.version;
-      }
 
       if (hasSoftwareUpdate) {
         g->availableUpdate = std::move(info);
@@ -12077,10 +12052,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       } else {
         g->availableUpdate = tr::SoftwareUpdateInfo{};
         syncControlStates();
-        if (cfgUpdated) {
-          setInfoBar(InfoSeverity::Info, L"模型配置已更新，重启后生效。");
-          showTrayBalloon(L"模型配置已更新", L"新的模型清单已就绪，重启后生效。");
-        }
         if (manual || g->updateDialogOpen) {
           g->updatePhase = UpdateDialogPhase::UpToDate;
           openUpdateDialog();

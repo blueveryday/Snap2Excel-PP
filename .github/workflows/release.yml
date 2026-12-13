@@ -233,8 +233,6 @@ jobs:
               [ -f "$f" ] && echo "$f"
             done
             echo "build/release/update.json"
-            echo "build/release/config.json"
-            echo "build/release/models.json"
             echo "build/release/SHA256SUMS.txt"
             echo "build/release/RELEASE_NOTES.md"
             echo "EOF"
@@ -247,8 +245,6 @@ jobs:
               [ -f "$f" ] && echo "$f"
             done
             echo "build/release/update.json"
-            echo "build/release/config.json"
-            echo "build/release/models.json"
             echo "build/release/SHA256SUMS.txt"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"

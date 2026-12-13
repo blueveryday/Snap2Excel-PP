@@ -10,7 +10,6 @@ Outputs (under build/release/):
                                        optional per-variant differential update zips
                                        (when --prev-release-dir is supplied)
   update.json                          self-update manifest (multi-variant + diffs)
-  config.json / models.json            manifests fetched by the GUI
   SHA256SUMS.txt                       checksums for all release assets
 
 The CUDA OCR/full bundles need the CUDA-enabled Paddle Inference package and the
@@ -114,7 +113,7 @@ FULL_README = f"""Snap2Excel-PP 完整 CUDA 包 {VERSION}
 =====================================
 
 这是一个独立完整包，已包含：
-  - 主包的全部 GUI / 文档 / 卸载脚本
+  - 主包的全部 GUI / 运行时 / 文档
   - CUDA 版 Paddle Inference（PP-OCR / 表格模型 GPU）
   - CUDA 11.8 / cuDNN 8.9 运行时
   - VLM CUDA 后端（MinerU Standard / Advanced）
@@ -365,10 +364,8 @@ def main() -> int:
             "diffs": variant_diffs[variant],
         }
 
-    # Manifests and release notes. Keep top-level version/zip/sha256 first so legacy
+    # Manifest and release notes. Keep top-level version/zip/sha256 first so legacy
     # clients and scripts/build-pages.sh's sed helper continue to read them directly.
-    for name in ("config.json", "models.json"):
-        shutil.copy2(ROOT / "resources" / name, RELEASE / name)
     if (ROOT / "RELEASE_NOTES.md").is_file():
         shutil.copy2(ROOT / "RELEASE_NOTES.md", RELEASE / "RELEASE_NOTES.md")
     update = {
@@ -387,7 +384,7 @@ def main() -> int:
     if not args.skip_cuda:
         assets += [OCR_ZIP.name, FULL_ZIP.name]
     assets += diff_assets
-    assets += ["update.json", "config.json", "models.json"]
+    assets += ["update.json"]
     sums = [f"{sha256(RELEASE / name)}  {name}" for name in assets]
     (RELEASE / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
