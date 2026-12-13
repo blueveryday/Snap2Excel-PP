@@ -831,127 +831,225 @@ inline cv::Mat maybeNormalizeScannedPage(const cv::Mat& bgr, PreprocessInfo* inf
   return out;
 }
 
-// Removes repeating diagonal translucent watermarks (e.g. "CONFIDENTIAL", "ARCHIVED",
-// "内部机密 严禁外传") without touching clean tables, faint horizontal/vertical grid lines,
-// or shaded cells. Gated by directional projection (Radon) variance: a repeating diagonal
-// watermark exhibits a strong projection peak along its slant angle (15..75 deg), whereas
-// axis-aligned table content peaks at 0/90 deg.
-inline cv::Mat maybeRemoveDiagonalWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
+// Detects repeating diagonal translucent watermarks (e.g. "CONFIDENTIAL", "ARCHIVED",
+// "liulidun.sa", "DRAFT 2026-Q4") across normal and tall/wide scrolling captures.
+// Uses morphological closing (black-hat contrast) so shaded cells and pastel logos are
+// ignored without masking out overlapping diagonal strokes, and combines tilted-blob
+// orientation consensus (handles columnar/grid-aligned watermarks) with Radon variance.
+inline bool detectDiagonalWatermark(const cv::Mat& bgr) {
   const int h = bgr.rows, w = bgr.cols;
-  if (h < 160 || w < 160) return bgr;
+  if (h < 160 || w < 160) return false;
 
-  cv::Mat gray;
-  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-
-  // Estimate page background luminance (90th percentile on a strided sample).
-  const int stepY = std::max(1, h / 128);
-  const int stepX = std::max(1, w / 128);
-  std::vector<uchar> samples;
-  samples.reserve(128 * 128);
-  for (int y = 0; y < h; y += stepY) {
-    const uchar* p = gray.ptr<uchar>(y);
-    for (int x = 0; x < w; x += stepX) samples.push_back(p[x]);
+  std::vector<cv::Rect> rois;
+  if (h > (int)std::lround(w * 1.8)) {
+    const int tileH = std::min(h, (int)std::lround(w * 1.4));
+    rois.push_back(cv::Rect(0, 0, w, tileH));
+    rois.push_back(cv::Rect(0, (h - tileH) / 2, w, tileH));
+    rois.push_back(cv::Rect(0, h - tileH, w, tileH));
+  } else if (w > (int)std::lround(h * 1.8)) {
+    const int tileW = std::min(w, (int)std::lround(h * 1.4));
+    rois.push_back(cv::Rect(0, 0, tileW, h));
+    rois.push_back(cv::Rect((w - tileW) / 2, 0, tileW, h));
+    rois.push_back(cv::Rect(w - tileW, 0, tileW, h));
+  } else {
+    rois.push_back(cv::Rect(0, 0, w, h));
   }
-  if (samples.size() < 64) return bgr;
-  const size_t i90 = (samples.size() * 90) / 100;
-  std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i90, samples.end());
-  const int bgLum = (int)samples[i90];
-  if (bgLum < 220) return bgr;
+
+  const cv::Mat k15 = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
+  const cv::Mat kDark = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+  const cv::Mat kH21 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(21, 1));
+  const cv::Mat kV21 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 21));
+  const cv::Mat kClose11 = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(11, 11));
+  const cv::Mat kOpen3 = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3));
+
+  for (const cv::Rect& r : rois) {
+    const cv::Mat roi = bgr(r);
+    const int rh = roi.rows, rw = roi.cols;
+    cv::Mat gray, localBg;
+    cv::cvtColor(roi, gray, cv::COLOR_BGR2GRAY);
+    cv::morphologyEx(gray, localBg, cv::MORPH_CLOSE, k15);
+
+    cv::Mat darkMask = cv::Mat::zeros(rh, rw, CV_8U);
+    cv::Mat wmCand = cv::Mat::zeros(rh, rw, CV_8U);
+    for (int y = 0; y < rh; ++y) {
+      const uchar* bp = roi.ptr<uchar>(y);
+      const uchar* gp = gray.ptr<uchar>(y);
+      const uchar* bgp = localBg.ptr<uchar>(y);
+      uchar* dp = darkMask.ptr<uchar>(y);
+      uchar* wp = wmCand.ptr<uchar>(y);
+      for (int x = 0; x < rw; ++x) {
+        const int gv = gp[x];
+        const int bgv = bgp[x];
+        const int diff = bgv - gv;
+        if (gv < 125 || diff > 100) {
+          dp[x] = 255;
+        } else if (bgv >= 200 && diff >= 10 && diff <= 90 && gv >= 145) {
+          const int b = bp[3 * x], g = bp[3 * x + 1], rv = bp[3 * x + 2];
+          const int chroma = std::max({b, g, rv}) - std::min({b, g, rv});
+          if (chroma <= 32) wp[x] = 255;
+        }
+      }
+    }
+
+    cv::Mat darkDil;
+    cv::dilate(darkMask, darkDil, kDark);
+    wmCand.setTo(0, darkDil);
+
+    cv::Mat hline, vline;
+    cv::morphologyEx(wmCand, hline, cv::MORPH_OPEN, kH21);
+    cv::morphologyEx(wmCand, vline, cv::MORPH_OPEN, kV21);
+    wmCand.setTo(0, hline);
+    wmCand.setTo(0, vline);
+    if (cv::countNonZero(wmCand) < 200) continue;
+
+    // 1) Tilted-blob orientation consensus (handles columnar & staggered diagonal watermarks).
+    const double bScale = std::min(1.0, 640.0 / (double)std::max(rh, rw));
+    const int bsw = std::max(32, (int)std::lround(rw * bScale));
+    const int bsh = std::max(32, (int)std::lround(rh * bScale));
+    cv::Mat bSmall, bBin, bClosed;
+    cv::resize(wmCand, bSmall, cv::Size(bsw, bsh), 0, 0, cv::INTER_AREA);
+    cv::threshold(bSmall, bBin, 5, 255, cv::THRESH_BINARY);
+    cv::morphologyEx(bBin, bClosed, cv::MORPH_CLOSE, kClose11);
+    cv::morphologyEx(bClosed, bClosed, cv::MORPH_OPEN, kOpen3);
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(bClosed, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    struct DiagBlob { double ang; double area; };
+    std::vector<DiagBlob> diagBlobs;
+    double hvArea = 0.0;
+    for (const auto& c : contours) {
+      const double area = cv::contourArea(c);
+      if (area < 45.0) continue;
+      const cv::RotatedRect rr = cv::minAreaRect(c);
+      const double longS = std::max((double)rr.size.width, (double)rr.size.height);
+      const double shortS = std::max(1.0, std::min((double)rr.size.width, (double)rr.size.height));
+      if (longS < 16.0 || longS / shortS < 1.8) continue;
+      double ang = (double)rr.angle;
+      if (rr.size.width < rr.size.height) ang += 90.0;
+      while (ang >= 90.0) ang -= 180.0;
+      while (ang < -90.0) ang += 180.0;
+      if (std::fabs(ang) >= 10.0 && std::fabs(ang) <= 78.0) {
+        diagBlobs.push_back({ang, area});
+      } else {
+        hvArea += area;
+      }
+    }
+    int bestCnt = 0;
+    double bestArea = 0.0;
+    for (const auto& b0 : diagBlobs) {
+      int cnt = 0;
+      double sumA = 0.0;
+      for (const auto& b1 : diagBlobs) {
+        if (std::fabs(b1.ang - b0.ang) <= 10.0) {
+          ++cnt;
+          sumA += b1.area;
+        }
+      }
+      if (cnt > bestCnt || (cnt == bestCnt && sumA > bestArea)) {
+        bestCnt = cnt;
+        bestArea = sumA;
+      }
+    }
+    if (bestCnt >= 4 && bestArea >= 450.0 && bestArea >= hvArea * 0.65) return true;
+
+    // 2) Directional Radon projection variance (handles continuous long diagonal text bands).
+    const double rScale = std::min(1.0, 400.0 / (double)std::max(rh, rw));
+    const int rsw = std::max(16, (int)std::lround(rw * rScale));
+    const int rsh = std::max(16, (int)std::lround(rh * rScale));
+    cv::Mat rSmall, rBin;
+    cv::resize(wmCand, rSmall, cv::Size(rsw, rsh), 0, 0, cv::INTER_AREA);
+    cv::threshold(rSmall, rBin, 14, 1, cv::THRESH_BINARY);
+    if (cv::countNonZero(rBin) < 120) continue;
+
+    const cv::Point2f center((float)rsw * 0.5f, (float)rsh * 0.5f);
+    double bestDiagVar = 0.0;
+    double hvMaxVar = 0.0;
+    cv::Mat rot;
+    for (int ang = -75; ang <= 90; ang += 5) {
+      cv::Mat M = cv::getRotationMatrix2D(center, (double)ang, 1.0);
+      cv::warpAffine(rBin, rot, M, cv::Size(rsw, rsh), cv::INTER_NEAREST, cv::BORDER_CONSTANT, 0);
+      double sum = 0.0, sumSq = 0.0;
+      for (int y = 0; y < rsh; ++y) {
+        const uchar* rp = rot.ptr<uchar>(y);
+        int rowSum = 0;
+        for (int x = 0; x < rsw; ++x) rowSum += rp[x];
+        sum += (double)rowSum;
+        sumSq += (double)rowSum * (double)rowSum;
+      }
+      const double mean = sum / (double)rsh;
+      const double var = std::max(0.0, sumSq / (double)rsh - mean * mean);
+      if (std::abs(ang) <= 8 || std::abs(ang) >= 82) {
+        hvMaxVar = std::max(hvMaxVar, var);
+      } else {
+        bestDiagVar = std::max(bestDiagVar, var);
+      }
+    }
+    if (bestDiagVar / std::max(1e-6, hvMaxVar) > 1.35 && bestDiagVar > 70.0) return true;
+  }
+  return false;
+}
+
+// Removes repeating diagonal translucent watermarks (e.g. "CONFIDENTIAL", "ARCHIVED",
+// "liulidun.sa", "内部机密 严禁外传") without touching clean tables, faint H/V grid lines,
+// or shaded cell / logo boundaries.
+inline cv::Mat maybeRemoveDiagonalWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
+  if (!detectDiagonalWatermark(bgr)) return bgr;
+
+  const int h = bgr.rows, w = bgr.cols;
+  const cv::Mat k15 = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
+  cv::Mat gray, localBgGray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::morphologyEx(gray, localBgGray, cv::MORPH_CLOSE, k15);
 
   cv::Mat darkMask = cv::Mat::zeros(h, w, CV_8U);
-  cv::Mat wmCand = cv::Mat::zeros(h, w, CV_8U);
-  const int wmHi = bgLum - 12;
+  cv::Mat wmCore = cv::Mat::zeros(h, w, CV_8U);
   for (int y = 0; y < h; ++y) {
     const uchar* bp = bgr.ptr<uchar>(y);
     const uchar* gp = gray.ptr<uchar>(y);
+    const uchar* bgp = localBgGray.ptr<uchar>(y);
     uchar* dp = darkMask.ptr<uchar>(y);
-    uchar* wp = wmCand.ptr<uchar>(y);
+    uchar* wp = wmCore.ptr<uchar>(y);
     for (int x = 0; x < w; ++x) {
-      const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
-      const int mx = std::max({b, g, r});
-      const int mn = std::min({b, g, r});
-      const int chroma = mx - mn;
       const int gv = gp[x];
-      if (gv < 120 && chroma < 40) {
+      const int bgv = bgp[x];
+      const int diff = bgv - gv;
+      if (gv < 125 || diff > 100) {
         dp[x] = 255;
-      } else if (gv >= 165 && gv <= wmHi && chroma <= 25) {
-        wp[x] = 255;
+      } else if (bgv >= 200 && diff >= 10 && diff <= 90 && gv >= 145) {
+        const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+        const int chroma = std::max({b, g, r}) - std::min({b, g, r});
+        if (chroma <= 32) wp[x] = 255;
       }
     }
   }
 
-  cv::Mat darkDil;
-  cv::dilate(darkMask, darkDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
-  wmCand.setTo(0, darkDil);
-
-  // Exclude axis-aligned faint grid lines and solid shaded cell fills.
-  cv::Mat hline, vline, solid;
-  cv::morphologyEx(wmCand, hline, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(21, 1)));
-  cv::morphologyEx(wmCand, vline, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 21)));
-  cv::morphologyEx(wmCand, solid, cv::MORPH_OPEN,
-                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9)));
-  cv::dilate(solid, solid, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(13, 13)));
-
-  cv::Mat wmClean = wmCand.clone();
-  wmClean.setTo(0, hline);
-  wmClean.setTo(0, vline);
-  wmClean.setTo(0, solid);
-
-  // Fast directional projection (Radon variance) on a <= 400 px downscaled copy.
-  const double scale = std::min(1.0, 400.0 / (double)std::max(h, w));
-  const int sw = std::max(16, (int)std::lround(w * scale));
-  const int sh = std::max(16, (int)std::lround(h * scale));
-  cv::Mat smallMask;
-  cv::resize(wmClean, smallMask, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-  cv::Mat smallBin;
-  cv::threshold(smallMask, smallBin, 30, 1, cv::THRESH_BINARY);
-  if (cv::countNonZero(smallBin) < 150) return bgr;
-
-  const cv::Point2f center((float)sw * 0.5f, (float)sh * 0.5f);
-  double bestDiagVar = 0.0;
-  double hvMaxVar = 0.0;
-  cv::Mat rot;
-  for (int ang = -75; ang <= 90; ang += 5) {
-    cv::Mat M = cv::getRotationMatrix2D(center, (double)ang, 1.0);
-    cv::warpAffine(smallBin, rot, M, cv::Size(sw, sh), cv::INTER_NEAREST, cv::BORDER_CONSTANT, 0);
-    double sum = 0.0, sumSq = 0.0;
-    for (int y = 0; y < sh; ++y) {
-      const uchar* rp = rot.ptr<uchar>(y);
-      int rowSum = 0;
-      for (int x = 0; x < sw; ++x) rowSum += rp[x];
-      sum += (double)rowSum;
-      sumSq += (double)rowSum * (double)rowSum;
-    }
-    const double mean = sum / (double)sh;
-    const double var = std::max(0.0, sumSq / (double)sh - mean * mean);
-    if (std::abs(ang) <= 10 || std::abs(ang) >= 80) {
-      hvMaxVar = std::max(hvMaxVar, var);
-    } else {
-      bestDiagVar = std::max(bestDiagVar, var);
-    }
-  }
-
-  const double ratio = bestDiagVar / std::max(1e-6, hvMaxVar);
-  if (ratio <= 1.35 || bestDiagVar <= 80.0) return bgr;
-
-  // Confirmed diagonal translucent watermark. Erase watermark pixels + 1-px antialiased
-  // fringe while strictly guarding dark text/rules and H/V grid lines.
-  cv::Mat eraseMask;
-  cv::dilate(wmClean, eraseMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
+  // Tight 4-connected 1-px guard preserves crisp text strokes while cleaning gaps between glyphs.
   cv::Mat darkGuard;
-  cv::dilate(darkMask, darkGuard, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+  cv::dilate(darkMask, darkGuard, cv::getStructuringElement(cv::MORPH_CROSS, cv::Size(3, 3)));
+  wmCore.setTo(0, darkGuard);
+
+  cv::Mat hline, vline;
+  cv::morphologyEx(wmCore, hline, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(21, 1)));
+  cv::morphologyEx(wmCore, vline, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 21)));
+  wmCore.setTo(0, hline);
+  wmCore.setTo(0, vline);
+
+  // Include 1-px antialiased watermark fringe while guarding dark text and H/V grid lines.
+  cv::Mat eraseMask;
+  cv::dilate(wmCore, eraseMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
+  eraseMask.setTo(0, gray < 165);
   eraseMask.setTo(0, darkGuard);
   eraseMask.setTo(0, hline);
   eraseMask.setTo(0, vline);
   if (cv::countNonZero(eraseMask) == 0) return bgr;
 
-  // Local morphological dilation preserves white paper as well as pastel cell highlights.
-  cv::Mat localBg;
-  cv::dilate(bgr, localBg, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15)));
+  // Morphological closing restores both white paper and exact pastel/logo fills without edge bleed.
+  cv::Mat localBgBgr;
+  cv::morphologyEx(bgr, localBgBgr, cv::MORPH_CLOSE, k15);
   cv::Mat out = bgr.clone();
-  localBg.copyTo(out, eraseMask);
+  localBgBgr.copyTo(out, eraseMask);
   if (info) info->watermarkRemoved = true;
   return out;
 }
@@ -1287,10 +1385,11 @@ inline cv::Mat maybeRemoveColoredOverlays(const cv::Mat& bgr, PreprocessInfo* in
 // translucent watermarks, colored stamps, ovals, strikethroughs, wavy lines, and
 // grid-crossing colored annotations). Strictly gated so clean tables pass through
 // byte-for-byte untouched.
-inline cv::Mat suppressTableInterference(const cv::Mat& bgr, PreprocessInfo* info = nullptr) {
+inline cv::Mat suppressTableInterference(const cv::Mat& bgr, PreprocessInfo* info = nullptr,
+                                         bool skipWatermark = false) {
   if (bgr.empty() || bgr.type() != CV_8UC3) return bgr;
   cv::Mat cur = bgr;
-  cur = preprocess_detail::maybeRemoveDiagonalWatermark(cur, info);
+  if (!skipWatermark) cur = preprocess_detail::maybeRemoveDiagonalWatermark(cur, info);
   cur = preprocess_detail::maybeRemoveColoredOverlays(cur, info);
   return cur;
 }
@@ -1495,9 +1594,14 @@ inline bool probeRedStampFast(const cv::Mat& smallBgr) {
   return false;
 }
 
-inline bool probeWatermarkFast(const cv::Mat& smallBgr, int bgLum) {
+inline bool probeWatermarkFast(const cv::Mat& bgr, const cv::Mat& smallBgr, int bgLum) {
+  if (bgLum < 210) return false;
+  // 1) Repeating diagonal watermark (handles tall/wide scrolling captures and columnar grids).
+  if (detectDiagonalWatermark(bgr)) return true;
+
+  // 2) Large translucent stamp (e.g. centered "第1页") with low fill and minimal dark ink.
   const int h = smallBgr.rows, w = smallBgr.cols;
-  if (h < 100 || w < 100 || bgLum < 210) return false;
+  if (h < 100 || w < 100) return false;
 
   cv::Mat gray;
   cv::cvtColor(smallBgr, gray, cv::COLOR_BGR2GRAY);
@@ -1539,37 +1643,6 @@ inline bool probeWatermarkFast(const cv::Mat& smallBgr, int bgLum) {
   wmClean.setTo(0, vline);
   wmClean.setTo(0, solid);
 
-  // 1) Repeating diagonal watermark via directional Radon projection variance.
-  cv::Mat smallBin;
-  cv::threshold(wmClean, smallBin, 30, 1, cv::THRESH_BINARY);
-  if (cv::countNonZero(smallBin) >= 140) {
-    const cv::Point2f center((float)w * 0.5f, (float)h * 0.5f);
-    double bestDiagVar = 0.0;
-    double hvMaxVar = 0.0;
-    cv::Mat rot;
-    for (int ang = -75; ang <= 90; ang += 10) {
-      cv::Mat M = cv::getRotationMatrix2D(center, (double)ang, 1.0);
-      cv::warpAffine(smallBin, rot, M, cv::Size(w, h), cv::INTER_NEAREST, cv::BORDER_CONSTANT, 0);
-      double sum = 0.0, sumSq = 0.0;
-      for (int y = 0; y < h; ++y) {
-        const uchar* rp = rot.ptr<uchar>(y);
-        int rowSum = 0;
-        for (int x = 0; x < w; ++x) rowSum += rp[x];
-        sum += (double)rowSum;
-        sumSq += (double)rowSum * (double)rowSum;
-      }
-      const double mean = sum / (double)h;
-      const double var = std::max(0.0, sumSq / (double)h - mean * mean);
-      if (std::abs(ang) <= 10 || std::abs(ang) >= 80) {
-        hvMaxVar = std::max(hvMaxVar, var);
-      } else {
-        bestDiagVar = std::max(bestDiagVar, var);
-      }
-    }
-    if (bestDiagVar / std::max(1e-6, hvMaxVar) > 1.35 && bestDiagVar > 70.0) return true;
-  }
-
-  // 2) Large translucent stamp (e.g. centered "第1页") with low fill and minimal dark ink.
   cv::Mat closed;
   cv::morphologyEx(wmClean, closed, cv::MORPH_CLOSE,
                    cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(9, 9)));
@@ -2174,7 +2247,7 @@ inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
       smallBgr = bgr;
     }
     res.hasRedStamp = preprocess_detail::probeRedStampFast(smallBgr);
-    res.hasWatermark = preprocess_detail::probeWatermarkFast(smallBgr, p85);
+    res.hasWatermark = preprocess_detail::probeWatermarkFast(bgr, smallBgr, p85);
     res.hasColorRules = !res.hasRedStamp && preprocess_detail::probeColorTableFast(smallBgr);
   }
 
@@ -2252,7 +2325,10 @@ inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions&
   if (opt.invertDarkMode) cur = preprocess_detail::maybeInvertDarkMode(cur, info);
   if (opt.dewarpPerspective) cur = preprocess_detail::maybeDewarpPerspective(cur, info);
   if (opt.deskew) cur = preprocess_detail::maybeDeskew(cur, info);
-  if (opt.removeWatermark) cur = preprocess_detail::maybeRemoveWatermark(cur, info);
+  if (opt.removeWatermark) {
+    cur = preprocess_detail::maybeRemoveDiagonalWatermark(cur, info);
+    cur = preprocess_detail::maybeRemoveWatermark(cur, info);
+  }
   if (opt.removeRedStamp) cur = preprocess_detail::maybeRemoveRedStamp(cur, info);
   if (opt.normalizeScan) cur = preprocess_detail::maybeNormalizeScannedPage(cur, info);
   if (opt.denoiseSpeckle) cur = preprocess_detail::maybeDenoiseSpeckle(cur, info);

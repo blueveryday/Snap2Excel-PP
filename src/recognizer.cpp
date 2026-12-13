@@ -1742,7 +1742,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
   const bool effColorRules = applied.colorRules;
   const GridSensitivity effGridSens =
       (dirs.gridSensitivity == GridSensitivity::Auto) ? applied.gridSensitivity : dirs.gridSensitivity;
-  const cv::Mat bgr = suppressTableInterference(applied.image);
+  const cv::Mat bgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
 
   if (vlmEngine) {
     vlmEngine->release();
@@ -2102,7 +2102,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   const bool effColorRules = applied.colorRules;
   const GridSensitivity effGridSens =
       (dirs.gridSensitivity == GridSensitivity::Auto) ? applied.gridSensitivity : dirs.gridSensitivity;
-  const cv::Mat bgr = suppressTableInterference(applied.image);
+  const cv::Mat bgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
 
   TableResult result;
 
