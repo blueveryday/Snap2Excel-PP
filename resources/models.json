@@ -7,9 +7,21 @@
       "dir": "SLANet_plus",
       "type": "structure",
       "display": "SLANet_plus (recommended)",
-      "size": 7997440,
-      "sha256": "68526c5c6573a8a17cdc14805e026f11c2545e42d89a1317bb58d3e1e4b58318",
-      "default": true
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=SLANet_plus/model.onnx",
+          "size": 7781613,
+          "sha256": "d5200c38388087786f7dc6c71cb326c5554bdb12da45ce24160c403a0d0779b1"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=SLANet_plus/inference.yml",
+          "size": 2035,
+          "sha256": "8a6372d3269a6f112fe13a2da7952a84da6e112c10a3146cbb43de5bd01d19fa"
+        }
+      ]
     },
     {
       "id": "SLANet",
@@ -40,9 +52,21 @@
       "dir": "PP-OCRv6_medium_det",
       "type": "det",
       "display": "PP-OCRv6_medium_det (recommended)",
-      "size": 62279680,
-      "sha256": "144d0621e059566e5086e228829171591c144c2deb07b2dad4962214fbabfcf7",
-      "default": true
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-OCRv6_medium_det/model.onnx",
+          "size": 62064319,
+          "sha256": "9d58088cce871cd690deae447f860df699f5db1d4e3ef21cc2a3229497e50ea2"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-OCRv6_medium_det/inference.yml",
+          "size": 886,
+          "sha256": "7298d5ead546584af2504d03355f881ac7a7bc0eb1e282d3e159277c1d0af871"
+        }
+      ]
     },
     {
       "id": "PP-OCRv6_small_det",
@@ -81,17 +105,41 @@
       "dir": "PP-OCRv6_small_rec",
       "type": "rec",
       "display": "PP-OCRv6_small_rec (recommended)",
-      "size": 21442560,
-      "sha256": "da460f968ce9f88325ac3a34fa302077d6e9b0dcefb16ba3137cd7796f879d06",
-      "default": true
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-OCRv6_small_rec/model.onnx",
+          "size": 21143574,
+          "sha256": "7a10319171913a664e03b9f84bb159dbc1c7c397a2ff7a79d89287df64c64d4b"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-OCRv6_small_rec/inference.yml",
+          "size": 150579,
+          "sha256": "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"
+        }
+      ]
     },
     {
       "id": "PP-OCRv6_medium_rec",
       "dir": "PP-OCRv6_medium_rec",
       "type": "rec",
       "display": "PP-OCRv6_medium_rec",
-      "size": 76851200,
-      "sha256": "4eecc1c6a4623765042e6fc15446da0da110b7d875b6b72b2d351d2b2dbd4da6"
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-OCRv6_medium_rec/model.onnx",
+          "size": 76538707,
+          "sha256": "9130a710dc98888b09ed15fc32aec92f0068ee57e2a77203571324aca5c265b1"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-OCRv6_medium_rec/inference.yml",
+          "size": 150580,
+          "sha256": "991b700facf5b50a7de193468207d5f4255b538dde0d312ae3b7c7a9b6873129"
+        }
+      ]
     },
     {
       "id": "PP-OCRv6_tiny_rec",
@@ -122,27 +170,63 @@
       "dir": "PP-LCNet_x1_0_table_cls",
       "type": "aux",
       "display": "PP-LCNet_x1_0_table_cls",
-      "size": 6860800,
-      "sha256": "d00942b82838dd00b8a04f4db4f5cc0c146d27f4a56eb2fd3986de86e3e844bf",
-      "default": true
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-LCNet_x1_0_table_cls/model.onnx",
+          "size": 6775213,
+          "sha256": "f02bf087e924dadfb109e3b7887d7d56dc961b80e08c64cacf1030f97345b3c3"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=PP-LCNet_x1_0_table_cls/inference.yml",
+          "size": 762,
+          "sha256": "891b1f4b0ccddaf6aca0fce8c8a38e5ab5da9f62fb9adaa7c75e161ee03bb787"
+        }
+      ]
     },
     {
       "id": "RT-DETR-L_wired_table_cell_det",
       "dir": "RT-DETR-L_wired_table_cell_det",
       "type": "aux",
       "display": "RT-DETR-L_wired_table_cell_det",
-      "size": 129935360,
-      "sha256": "da4a5ec40f1d86fd00aa6dc739e8e9d18a575b9960c0798be3ec93c47025074d",
-      "default": true
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=RT-DETR-L_wired_table_cell_det/model.onnx",
+          "size": 129342691,
+          "sha256": "7048b77b99e1b2d5cfecdb321fe9f6c45349c8a0139861aed96c353b981da868"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=RT-DETR-L_wired_table_cell_det/inference.yml",
+          "size": 1630,
+          "sha256": "edf6d6180f2b9e3e666c744ee5ded38a72c6ef9056cd193250e3e55ba268acef"
+        }
+      ]
     },
     {
       "id": "RT-DETR-L_wireless_table_cell_det",
       "dir": "RT-DETR-L_wireless_table_cell_det",
       "type": "aux",
       "display": "RT-DETR-L_wireless_table_cell_det",
-      "size": 129935360,
-      "sha256": "6f0a78b0444fb0e50f7762a78c15ca38df6402b814558ef00dbcb1f5fc2a5a3d",
-      "default": true
+      "default": true,
+      "files": [
+        {
+          "name": "model.onnx",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=RT-DETR-L_wireless_table_cell_det/model.onnx",
+          "size": 129342691,
+          "sha256": "335e8074ee2957d4f19f754ac4431fb2aec96429ec139643f95dad3a554b7e32"
+        },
+        {
+          "name": "inference.yml",
+          "url": "https://www.modelscope.cn/api/v1/models/x5005x/Snap2Excel-PP-ONNX/repo?Revision=master&FilePath=RT-DETR-L_wireless_table_cell_det/inference.yml",
+          "size": 1633,
+          "sha256": "f2d0f00ea42aacc162f72a35cf54330e392a7d669e9a1b43896d3bd77a512621"
+        }
+      ]
     }
   ],
   "vlm": {

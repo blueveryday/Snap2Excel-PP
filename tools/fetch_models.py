@@ -25,9 +25,26 @@ def sha256(path):
 
 def fetch(spec, dest_root):
     name = spec["id"]
+    out_dir = os.path.join(dest_root, spec["dir"])
+
+    # ONNX models are distributed as loose files (model.onnx + inference.yml), each with its
+    # own URL/size/sha256, instead of a single {name}_infer.tar archive.
+    if spec.get("files"):
+        os.makedirs(out_dir, exist_ok=True)
+        for f in spec["files"]:
+            path = os.path.join(out_dir, f["name"])
+            if not os.path.exists(path) or (f["size"] and os.path.getsize(path) != f["size"]):
+                print(f"downloading {name}/{f['name']} ({f['size'] or '?'} bytes)")
+                urllib.request.urlretrieve(f["url"], path)
+            if f["size"] and os.path.getsize(path) != f["size"]:
+                raise SystemExit(f"{name}/{f['name']}: size mismatch")
+            if f["sha256"] and sha256(path) != f["sha256"]:
+                raise SystemExit(f"{name}/{f['name']}: sha256 mismatch")
+        print(f"{name}: ready in {out_dir}")
+        return
+
     url = spec["url_template"].format(name=name)
     tar_path = os.path.join(dest_root, name + "_infer.tar")
-    out_dir = os.path.join(dest_root, spec["dir"])
 
     if not os.path.exists(tar_path) or os.path.getsize(tar_path) != spec["size"]:
         print(f"downloading {name} ({spec['size']} bytes)")
@@ -59,7 +76,7 @@ def main():
     for spec in cfg["models"]:
         if args.only and spec["id"] not in args.only:
             continue
-        if not spec["size"]:
+        if not spec.get("files") and not spec.get("size"):
             print(f"skipping {spec['id']} (no size/hash recorded)")
             continue
         fetch({**spec, "url_template": cfg["url_template"]}, args.dest)

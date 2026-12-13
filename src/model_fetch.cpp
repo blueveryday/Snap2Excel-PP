@@ -749,6 +749,17 @@ bool parseModelCatalogJson(const std::string& text, ModelCatalog& out) {
       s.display = m.value("display", s.id);
       s.size = m.value("size", (long long)0);
       s.sha256 = m.value("sha256", std::string());
+      if (m.contains("files") && m["files"].is_array()) {
+        for (const auto& fj : m["files"]) {
+          if (!fj.is_object()) continue;
+          ModelFileSpec f;
+          f.name = fj.value("name", std::string());
+          f.url = fj.value("url", std::string());
+          f.size = fj.value("size", (long long)0);
+          f.sha256 = normalizeSha256Hex(fj.value("sha256", std::string()));
+          if (!f.name.empty() && !f.url.empty()) s.files.push_back(std::move(f));
+        }
+      }
       if (s.id.empty()) return false;
       c.models.push_back(std::move(s));
     }
@@ -1600,6 +1611,12 @@ const ModelSpec* findModelSpec(const ModelCatalog& cat, const std::string& id) {
   return nullptr;
 }
 
+namespace {
+// Defined later in this file; declared here so the loose-file download branch below can drop
+// partial `.part*` artifacts after a failed size/sha check.
+void cleanupDownloadArtifacts(const std::wstring& path);
+}
+
 bool modelDirReady(const std::wstring& modelsDir, const std::string& dir) {
   std::wstring base = joinPath(modelsDir, dir);
   for (const wchar_t* f : {L"\\model.onnx", L"\\inference.yml"})
@@ -1633,6 +1650,117 @@ bool ensureModels(const ModelCatalog& cat, const std::wstring& modelsDir,
             ? (L"(" + std::to_wstring(fetchIdx) + L"/" + std::to_wstring(totalToFetch) + L") " +
                rawLabel)
             : rawLabel;
+
+    // Per-file distribution (ONNX): download model.onnx + inference.yml individually, verify
+    // each against its own size/sha256, and only move a fully-verified file into place so a
+    // partial download can never satisfy modelDirReady().
+    if (!spec->files.empty()) {
+      const std::wstring targetDir = joinPath(modelsDir, spec->dir);
+      CreateDirectoryW(targetDir.c_str(), nullptr);
+      const size_t nf = spec->files.size();
+      for (size_t fi = 0; fi < nf; ++fi) {
+        if (cancel && cancel->load()) {
+          error = L"已取消";
+          return false;
+        }
+        const ModelFileSpec& f = spec->files[fi];
+        const std::wstring finalPath = joinPath(targetDir, f.name);
+        const std::wstring stagePath = finalPath + L".download";
+        const std::wstring flabel =
+            nf > 1 ? (L"(" + std::to_wstring(fi + 1) + L"/" + std::to_wstring(nf) + L") " +
+                     label + L" " + widen(f.name))
+                   : (label + L" " + widen(f.name));
+
+        // Reuse an already-installed verified file.
+        bool ready = false;
+        long long existing = 0;
+        if (fileSizeOf(finalPath, existing) && existing > 0 &&
+            (f.size <= 0 || existing == f.size)) {
+          if (f.sha256.empty()) {
+            ready = true;
+          } else {
+            bool hashed = false;
+            const std::string h = sha256Hex(finalPath, hashed, cancel);
+            if (cancel && cancel->load()) {
+              error = L"已取消";
+              return false;
+            }
+            ready = hashed && iequalsAscii(h, f.sha256);
+          }
+        }
+        if (ready) {
+          if (progress) progress(-1, L"已就绪 " + flabel);
+          continue;
+        }
+
+        bool retriedFromZero = false;
+        for (;;) {
+          if (cancel && cancel->load()) {
+            error = L"已取消";
+            return false;
+          }
+          long long partial = 0;
+          const bool resuming = fileSizeOf(stagePath, partial) && partial > 0;
+          int startPct = 0;
+          if (resuming && f.size > 0)
+            startPct = (int)std::min(99LL, partial * 100 / f.size);
+          const std::wstring verb = resuming ? L"继续下载模型文件 " : L"正在下载模型文件 ";
+          if (progress) progress(startPct, verb + flabel);
+          std::wstring dlError;
+          const bool ok = httpDownloadAccelerated(
+              widen(f.url), stagePath, cancel,
+              [&](int pct) {
+                if (progress && pct >= 0) progress(pct, verb + flabel);
+              },
+              dlError, false, true);
+          if (!ok) {
+            if (cancel && cancel->load()) {
+              error = L"已取消";
+              return false;
+            }
+            error = dlError.empty() ? (L"下载失败：" + flabel) : dlError;
+            return false;
+          }
+
+          long long got = 0;
+          const bool sizeOk = f.size <= 0 || (fileSizeOf(stagePath, got) && got == f.size);
+          bool hashOk = true;
+          if (sizeOk && !f.sha256.empty()) {
+            if (progress) progress(-1, L"正在校验模型文件 " + flabel + L"…");
+            bool hashed = false;
+            const std::string h = sha256Hex(stagePath, hashed, cancel);
+            if (cancel && cancel->load()) {
+              error = L"已取消";
+              return false;
+            }
+            hashOk = hashed && iequalsAscii(h, f.sha256);
+          }
+          if (sizeOk && hashOk) {
+            if (!MoveFileExW(stagePath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+              error = L"保存模型文件失败（磁盘/权限？）：" + flabel;
+              return false;
+            }
+            if (progress) progress(-1, L"完成 " + flabel);
+            break;
+          }
+
+          cleanupDownloadArtifacts(stagePath);
+          if (retriedFromZero) {
+            error = std::wstring(sizeOk ? L"模型文件 SHA-256 校验失败："
+                                        : L"模型文件大小校验失败：") +
+                    flabel;
+            return false;
+          }
+          retriedFromZero = true;
+        }
+      }
+      if (!modelDirReady(modelsDir, spec->dir)) {
+        error = L"模型文件缺失：" + label;
+        return false;
+      }
+      continue;
+    }
+
     const std::wstring tarPath = joinPath(modelsDir, spec->id + "_infer.tar");
     const std::wstring targetDir = joinPath(modelsDir, spec->dir);
 

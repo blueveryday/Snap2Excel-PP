@@ -13,12 +13,24 @@
 
 namespace tr {
 
+// One loose file of a model distributed as individual files (e.g. model.onnx + inference.yml)
+// instead of a single .tar archive. `name` is the target filename under models/<dir>/.
+struct ModelFileSpec {
+  std::string name;    // target filename under models/<dir>/ (e.g. "model.onnx")
+  std::string url;     // absolute download URL
+  long long size = 0;  // exact byte size (0 = unknown)
+  std::string sha256;  // 64-char hex SHA-256 (empty = not recorded)
+};
+
 struct ModelSpec {
   std::string id;       // e.g. "SLANet_plus" (also the folder name)
   std::string dir;      // folder name under the models root
   std::string display;  // human-readable label
-  long long size = 0;   // archive size in bytes (0 = unknown)
-  std::string sha256;   // archive sha256 hex (empty = not recorded)
+  long long size = 0;   // legacy .tar archive size in bytes (0 = unknown; unused when files set)
+  std::string sha256;   // legacy .tar archive sha256 hex (empty = not recorded)
+  // When non-empty, the model is fetched file-by-file from these URLs (ignores urlTemplate/size/
+  // sha256 above). Otherwise the legacy single `{name}_infer.tar` flow is used.
+  std::vector<ModelFileSpec> files;
 };
 
 // One directly-downloaded file inside a MinerU VLM source pack (e.g. GGUF decoder or mmproj).
@@ -78,7 +90,7 @@ bool isVlmModelId(const ModelCatalog& cat, const std::string& id);
 // Directory containing the running exe (no trailing slash).
 std::wstring exeDir();
 
-// True when modelsDir\<dir> already holds inference.json/pdiparams/yml.
+// True when modelsDir\<dir> already holds model.onnx + inference.yml.
 bool modelDirReady(const std::wstring& modelsDir, const std::string& dir);
 
 // Progress callback: percent of the current archive (0..100, or -1 for an
