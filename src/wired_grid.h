@@ -1165,16 +1165,26 @@ inline bool reconstructWiredTableFromGridLines(
     const int newChars = wired_detail::textCharCount(res.grid);
     int newNonEmptyCells = 0;
     int newNonEmptyRows = 0;
-    for (const auto& row : res.grid) {
-      bool rowHasText = false;
-      for (const auto& cellText : row) {
+    int newFirstPopRow = -1, newLastPopRow = -1;
+    int newSparseRows = 0;
+    const int sparseRowCap = std::max(1, C / 3);
+    for (int r = 0; r < (int)res.grid.size(); ++r) {
+      int rowCells = 0;
+      for (const auto& cellText : res.grid[(size_t)r]) {
         if (!cellText.empty()) {
           ++newNonEmptyCells;
-          rowHasText = true;
+          ++rowCells;
         }
       }
-      if (rowHasText) ++newNonEmptyRows;
+      if (rowCells > 0) {
+        ++newNonEmptyRows;
+        if (newFirstPopRow < 0) newFirstPopRow = r;
+        newLastPopRow = r;
+        if (rowCells <= sparseRowCap) ++newSparseRows;
+      }
     }
+    const int newInteriorBlankRows =
+        newFirstPopRow >= 0 ? (newLastPopRow - newFirstPopRow + 1 - newNonEmptyRows) : 0;
     if (structuralRepair) {
       const bool uncrushedCells =
           newNonEmptyCells >= outerNonEmptyCells + std::max(3, outerNonEmptyCells / 12);
@@ -1193,6 +1203,16 @@ inline bool reconstructWiredTableFromGridLines(
       if (!rowReduction && outerNonEmptyCells > 0 &&
           newNonEmptyCells < (int)(outerNonEmptyCells * 0.85)) {
         return false;
+      }
+      // When CV adds rows over a neural grid, reject grids that introduce interior blank
+      // rows or slice wrapped multi-line paragraphs into sparse continuation rows.
+      if (!rowReduction && gainedRows >= 2) {
+        if (newInteriorBlankRows > 0) return false;
+        if (gainedCols <= 0 && outerNonEmptyCells > 0 &&
+            newSparseRows >= std::max(2, gainedRows) &&
+            newNonEmptyCells < outerNonEmptyCells + gainedRows * std::max(2, C / 2)) {
+          return false;
+        }
       }
     }
 

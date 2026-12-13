@@ -2354,18 +2354,24 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       for (const auto& b : ocrBoxes) {
         if (!b.text.empty()) ++nonEmptyOcr;
       }
-      bool outerHasBlankRow = false;
-      for (const auto& row : result.grid) {
+      int firstNonEmptyRow = -1, lastNonEmptyRow = -1;
+      for (int r = 0; r < (int)result.grid.size(); ++r) {
         bool rowHasText = false;
-        for (const auto& cellText : row) {
+        for (const auto& cellText : result.grid[(size_t)r]) {
           if (!cellText.empty()) {
             ++gateNonEmptyCells;
             rowHasText = true;
           }
         }
-        if (rowHasText) ++gateNonEmptyRows;
-        else outerHasBlankRow = true;
+        if (rowHasText) {
+          ++gateNonEmptyRows;
+          if (firstNonEmptyRow < 0) firstNonEmptyRow = r;
+          lastNonEmptyRow = r;
+        }
       }
+      const bool outerHasBlankRow =
+          firstNonEmptyRow >= 0 &&
+          (lastNonEmptyRow - firstNonEmptyRow + 1) > gateNonEmptyRows;
       const double ocrCoverage =
           nonEmptyOcr > 0 ? (double)matchedOcr / (double)nonEmptyOcr : 1.0;
       const bool rowsCollapsed = outerRows < (int)(ocrRows * 0.85);
@@ -3239,8 +3245,25 @@ TableResult Recognizer::Impl::assembleTableResult(const cv::Mat& bgr,
             accept = (geoChars >= (int)(inBoxChars * 0.98)) && (geoRowsWiderThanCur >= 2);
           } else {
             const bool preservesText = geoChars >= (int)(curChars * 0.98);
-            const bool recoversCells = geoNonEmpty >= curNonEmpty + 2;
             const bool recoversChars = geoChars >= curChars + 6 && geoNonEmpty >= curNonEmpty;
+            bool recoversCells = geoNonEmpty >= curNonEmpty + 2;
+            // When adding rows without recovering new text, reject if the extra rows are
+            // sparse continuation rows (splitting wrapped multi-line headers/cells).
+            if (recoversCells && !recoversChars && moreRows && !moreCols) {
+              auto countSparse = [](const std::vector<std::vector<std::string>>& g, int cols) {
+                const int sparseMax = std::max(1, cols / 3);
+                int cnt = 0;
+                for (const auto& row : g) {
+                  int ne = 0;
+                  for (const auto& c : row) if (!c.empty()) ++ne;
+                  if (ne > 0 && ne <= sparseMax) ++cnt;
+                }
+                return cnt;
+              };
+              if (countSparse(geoGrid, tryCols) > countSparse(result.grid, curCols)) {
+                recoversCells = false;
+              }
+            }
             accept = preservesText && (recoversCells || recoversChars);
           }
           if (accept) {
@@ -3255,62 +3278,69 @@ TableResult Recognizer::Impl::assembleTableResult(const cv::Mat& bgr,
     }
   }
 
-  // Wireless SLANet direct-box recovery: on borderless tables RT-DETR cell detection
-  // sometimes misses empty columns or merges stacked rows, causing mapAndGetMax to shift
-  // rows upward (leaving trailing blank rows) or drop a column's text. Comparing against
-  // direct SLANet_plus token-box matching (pure geometry, <1 ms, no extra inference)
-  // recovers those rows/cells whenever it strictly improves coverage without losing text.
-  if (tableCls == "wireless_table" && !structRes.structure.empty() &&
-      !structRes.bboxFloat.empty() && !ocrBoxes.empty()) {
-    const std::vector<mineru::OcrItem> ocrItems =
-        mineru::buildOcrItems(ocrBoxes, imgH, imgW);
-    const mineru::PaddleTableOutput slaOut = mineru::runPaddleTableMatch(
-        structRes.structure, structRes.bboxFloat, ocrItems, /*filterOcrResult=*/true);
-    if (!slaOut.predHtml.empty()) {
-      TableResult slaDirect = mineru::buildTableResultFromHtml(
-          slaOut.predHtml, slaOut.logicPoints, slaOut.cellBboxes, tableCls);
-      auto measureGrid = [](const std::vector<std::vector<std::string>>& g,
-                            int* nonEmptyRows, int* nonEmptyCells, int* chars) {
-        int nr = 0, nc = 0, ch = 0;
-        for (const auto& row : g) {
-          bool rowHas = false;
-          for (const auto& cell : row) {
-            if (!cell.empty()) {
-              ++nc;
-              ch += (int)cell.size();
-              rowHas = true;
-            }
+  // SLANet direct-box recovery: when RT-DETR cell detection misses empty columns or
+  // merges stacked rows, mapAndGetMax shifts rows and leaves blank rows or dropped text.
+  // Compare against direct SLANet_plus token-box matching (<1 ms, zero extra inference):
+  // - On any table with all-empty rows (including wired tables where RT-DETR missed a
+  //   header/body row), allow strictly recovering more non-empty rows.
+  // - On borderless or horizontal-rule tables (lacking a closed wired grid), also allow
+  //   recovering strictly more cells or dropped text.
+  if (!structRes.structure.empty() && !structRes.bboxFloat.empty() && !ocrBoxes.empty()) {
+    auto measureGrid = [](const std::vector<std::vector<std::string>>& g,
+                          int* nonEmptyRows, int* nonEmptyCells, int* chars) {
+      int nr = 0, nc = 0, ch = 0;
+      for (const auto& row : g) {
+        bool rowHas = false;
+        for (const auto& cell : row) {
+          if (!cell.empty()) {
+            ++nc;
+            ch += (int)cell.size();
+            rowHas = true;
           }
-          if (rowHas) ++nr;
         }
-        *nonEmptyRows = nr;
-        *nonEmptyCells = nc;
-        *chars = ch;
-      };
-      int curNR = 0, curNC = 0, curCh = 0;
-      int slaNR = 0, slaNC = 0, slaCh = 0;
-      measureGrid(result.grid, &curNR, &curNC, &curCh);
-      measureGrid(slaDirect.grid, &slaNR, &slaNC, &slaCh);
-      const bool keepsText = slaCh >= (int)(curCh * 0.98);
-      const bool moreRows = slaNR > curNR;
-      const bool moreText = slaCh >= curCh + 4 && slaNR >= curNR;
-      const bool moreCells = slaNR >= curNR && slaNC >= curNC + 2;
-      if (!slaDirect.grid.empty() && keepsText && (moreRows || moreText || moreCells)) {
-        result = std::move(slaDirect);
-        if (matchedOcrCount) {
-          int totalOcrChars = 0, nonEmptyOcr = 0;
-          for (const auto& ob : ocrBoxes) {
-            if (!ob.text.empty()) {
-              ++nonEmptyOcr;
-              totalOcrChars += (int)ob.text.size();
+        if (rowHas) ++nr;
+      }
+      *nonEmptyRows = nr;
+      *nonEmptyCells = nc;
+      *chars = ch;
+    };
+    int curNR = 0, curNC = 0, curCh = 0;
+    measureGrid(result.grid, &curNR, &curNC, &curCh);
+    const bool hasBlankRow = curNR < (int)result.grid.size();
+    const bool nonClosedWired = (tableCls == "wireless_table") || !hasStrongWiredGrid(bgr);
+    if (hasBlankRow || nonClosedWired) {
+      const std::vector<mineru::OcrItem> ocrItems =
+          mineru::buildOcrItems(ocrBoxes, imgH, imgW);
+      const mineru::PaddleTableOutput slaOut = mineru::runPaddleTableMatch(
+          structRes.structure, structRes.bboxFloat, ocrItems, /*filterOcrResult=*/true);
+      if (!slaOut.predHtml.empty()) {
+        TableResult slaDirect = mineru::buildTableResultFromHtml(
+            slaOut.predHtml, slaOut.logicPoints, slaOut.cellBboxes, tableCls);
+        int slaNR = 0, slaNC = 0, slaCh = 0;
+        measureGrid(slaDirect.grid, &slaNR, &slaNC, &slaCh);
+        const bool keepsText = slaCh >= (int)(curCh * 0.98);
+        const bool keepsTextForRowRecovery = slaCh >= (int)(curCh * 0.95);
+        const bool moreRows =
+            slaNR > curNR && slaNC >= curNC && keepsTextForRowRecovery;
+        const bool moreText = (tableCls == "wireless_table") && slaCh >= curCh + 4 && slaNR >= curNR;
+        const bool moreCells = nonClosedWired && keepsText && slaNR >= curNR && slaNC >= curNC + 2;
+        if (!slaDirect.grid.empty() && (moreRows || moreText || moreCells)) {
+          result = std::move(slaDirect);
+          if (matchedOcrCount) {
+            int totalOcrChars = 0, nonEmptyOcr = 0;
+            for (const auto& ob : ocrBoxes) {
+              if (!ob.text.empty()) {
+                ++nonEmptyOcr;
+                totalOcrChars += (int)ob.text.size();
+              }
             }
+            const int estMatched =
+                totalOcrChars > 0
+                    ? (int)std::lround((double)nonEmptyOcr *
+                                       std::min(1.0, (double)slaCh / (double)totalOcrChars))
+                    : slaNC;
+            *matchedOcrCount = std::max(*matchedOcrCount, estMatched);
           }
-          const int estMatched =
-              totalOcrChars > 0
-                  ? (int)std::lround((double)nonEmptyOcr *
-                                     std::min(1.0, (double)slaCh / (double)totalOcrChars))
-                  : slaNC;
-          *matchedOcrCount = std::max(*matchedOcrCount, estMatched);
         }
       }
     }
