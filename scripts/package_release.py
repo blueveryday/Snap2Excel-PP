@@ -48,18 +48,18 @@ VLM_ZIP = RELEASE / "Snap2Excel-PP-cuda-vlm.zip"
 OCR_ZIP = RELEASE / "Snap2Excel-PP-cuda-ocr.zip"
 FULL_ZIP = RELEASE / "Snap2Excel-PP-win64-cuda-full.zip"
 
-PADDLE = [
-    "paddle_inference.dll", "phi.dll", "common.dll", "mkldnn.dll",
-    "mklml.dll", "libiomp5md.dll", "vcomp140.dll",
+ORT_RUNTIME = [
+    "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll",
+    "openvino_c.dll", "openvino.dll", "openvino_intel_cpu_plugin.dll",
+    "openvino_onnx_frontend.dll", "tbb12.dll", "tbbbind_2_5.dll", "tbbmalloc.dll",
 ]
-REQUIRED = PADDLE + [
+REQUIRED = ORT_RUNTIME + [
     "pdfium.dll", "ggml.dll", "ggml-base.dll", "libomp.dll",
 ]
 VLM = ["llama.dll", "mtmd.dll"]
 MSVC = ["MSVCP140.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll"]
 VLM_CUDA = ["ggml-cuda.dll", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]
-GPU_PADDLE = ["paddle_inference.dll", "phi.dll", "common.dll", "mkldnn.dll",
-              "mklml.dll", "libiomp5md.dll"]
+GPU_ORT = ["onnxruntime_providers_cuda.dll"]
 
 VARIANT_LABELS = {
     "win64": "标准版 (CPU + Vulkan)",
@@ -90,23 +90,18 @@ OCR_README = f"""Snap2Excel-PP CUDA OCR 加速包 {VERSION}
 ===========================================
 
 用途
-  将 PP-OCR / SLANet / PP-LCNet / RT-DETR 的推理运行时替换为 CUDA GPU 版
-  Paddle Inference，并附带 CUDA 11.8 / cuDNN 8.9 运行时 DLL。
+  为 PP-OCR / SLANet / PP-LCNet / RT-DETR 添加 ONNX Runtime CUDA 12 执行提供器，
+  与 MinerU VLM 共享 CUDA 12 运行时（无需重复打包 CUDA 11.8）。
 
 安装
   1. 先安装同版本的 Snap2Excel-PP {VERSION} 主包。
-  2. 将本压缩包内的所有 DLL 解压到 Snap2Excel-PP.exe 同级目录，覆盖同名文件。
+  2. 将本压缩包内的所有 DLL 解压到 Snap2Excel-PP.exe 同级目录。
   3. 启动程序，在「OCR 推理设备」中选择自动或仅 GPU。
 
-包含
-  - CUDA 版 paddle_inference.dll / phi.dll / common.dll / mkldnn.dll / mklml.dll
-  - CUDA 11.8 运行时：cudart / cuBLAS / cuFFT / cuRAND
-  - cuDNN 8.9 运行时
-
 注意
-  - 仅匹配同一版本的主包；仅支持 NVIDIA GPU（CUDA 11.8 / cuDNN 8.9）。
-  - 不含 TensorRT；Paddle 的 TensorRT 加速不会启用。
-  - 主包升级后请重新解压对应版本的 CUDA OCR 包。
+  - 仅匹配同一版本的主包；需要 NVIDIA GPU（CUDA 12 / cuDNN 9）。
+  - 主包已内置 DirectML，AMD / Intel / NVIDIA 显卡均可直接选择 GPU 模式；
+    本加速包用于 NVIDIA 显卡进一步释放 CUDA 极限性能。
 """
 
 FULL_README = f"""Snap2Excel-PP 完整 CUDA 包 {VERSION}
@@ -252,9 +247,9 @@ def main() -> int:
     else:
         gpu_lib = args.paddle_gpu_lib
         cuda_runtime = args.cuda_runtime
-        for name in GPU_PADDLE:
+        for name in GPU_ORT:
             if not (gpu_lib / name).is_file():
-                print(f"[X] missing CUDA Paddle DLL: {gpu_lib / name}", file=sys.stderr)
+                print(f"[X] missing CUDA ORT DLL: {gpu_lib / name}", file=sys.stderr)
                 return 1
         cuda_dlls = sorted(cuda_runtime.glob("*.dll"))
         if not cuda_dlls:
@@ -265,12 +260,12 @@ def main() -> int:
                 print(f"[X] missing llama CUDA DLL: {llama_cuda / name}", file=sys.stderr)
                 return 1
 
-        ocr_entries = [(gpu_lib / name, name) for name in GPU_PADDLE]
+        ocr_entries = [(gpu_lib / name, name) for name in GPU_ORT]
         ocr_entries += [(dll, dll.name) for dll in cuda_dlls]
         write_zip_files(OCR_ZIP, ocr_entries)
         append_text(OCR_ZIP, "README-CUDA-OCR.txt", OCR_README)
 
-        ocr_overlay = {name: build_diff.FileSource(path=gpu_lib / name) for name in GPU_PADDLE}
+        ocr_overlay = {name: build_diff.FileSource(path=gpu_lib / name) for name in GPU_ORT}
         for dll in cuda_dlls:
             ocr_overlay[dll.name] = build_diff.FileSource(path=dll)
         ocr_overlay["README-CUDA-OCR.txt"] = build_diff.FileSource(raw=OCR_README.encode("utf-8"))
@@ -283,15 +278,13 @@ def main() -> int:
         cuda_full_tree.update(vlm_overlay)
         curr_trees["cuda-full"] = cuda_full_tree
 
-        # Full bundle: main stage + GPU Paddle + CUDA/cuDNN + VLM CUDA. Build the
-        # archive directly so we never duplicate ~4 GB on disk.
-        replaced = set(GPU_PADDLE)
+        replaced = set(GPU_ORT)
         full_entries = []
         for path in sorted(STAGE.rglob("*")):
             if path.is_file() and path.name not in replaced:
                 rel = path.relative_to(STAGE).as_posix()
                 full_entries.append((path, f"{STAGE_NAME}-cuda-full/{rel}"))
-        full_entries += [(gpu_lib / name, f"{STAGE_NAME}-cuda-full/{name}") for name in GPU_PADDLE]
+        full_entries += [(gpu_lib / name, f"{STAGE_NAME}-cuda-full/{name}") for name in GPU_ORT]
         full_entries += [(dll, f"{STAGE_NAME}-cuda-full/{dll.name}") for dll in cuda_dlls]
         full_entries += [(llama_cuda / name, f"{STAGE_NAME}-cuda-full/llama/{name}")
                          for name in VLM_CUDA]

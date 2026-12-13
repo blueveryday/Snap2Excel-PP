@@ -1602,7 +1602,7 @@ const ModelSpec* findModelSpec(const ModelCatalog& cat, const std::string& id) {
 
 bool modelDirReady(const std::wstring& modelsDir, const std::string& dir) {
   std::wstring base = joinPath(modelsDir, dir);
-  for (const wchar_t* f : {L"\\inference.json", L"\\inference.pdiparams", L"\\inference.yml"})
+  for (const wchar_t* f : {L"\\model.onnx", L"\\inference.yml"})
     if (GetFileAttributesW((base + f).c_str()) == INVALID_FILE_ATTRIBUTES) return false;
   return true;
 }

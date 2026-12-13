@@ -13,10 +13,15 @@ models/
 
 # Vendored binaries — reproducible from README.md / tools/ scripts
 third_party/paddle/
+third_party/onnxruntime/
+third_party/openvino/
 third_party/third_party/
 third_party/opencv5_install/
 third_party/tars/
 third_party/llama/
+
+# Build-time diagnostics (OpenVINO kernel header checks, etc.)
+kernel.errors.txt
 *.exe
 *.obj
 *.pdb

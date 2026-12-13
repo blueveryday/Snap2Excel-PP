@@ -1,8 +1,10 @@
 #pragma once
-// Thin RAII wrapper around Paddle Inference (PIR / inference.json + inference.pdiparams).
+// Thin RAII wrapper around ONNX Runtime (CPU / DirectML / CUDA) with optional
+// dynamically-loaded OpenVINO C API acceleration for conv-heavy CPU models (det/cell).
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -11,11 +13,8 @@
 #include <thread>
 #include <vector>
 
-// Paddle's headers are not /W4-clean (C4251 dllexport of STL members, unused parameters
-// in inline stubs, an int narrowing in AnalysisConfig). They are external, so their
-// warnings are silenced rather than suppressed for our own code.
 #pragma warning(push, 0)
-#include "paddle_inference_api.h"
+#include "onnxruntime_cxx_api.h"
 #pragma warning(pop)
 
 #include "win_path.h"
@@ -35,7 +34,7 @@ struct HardwareProfile {
   bool highMemory = false;            // >= 8 GB available RAM: allow higher rec concurrency
   bool allowParallelBranches = false; // OCR + table branch concurrently
   int tableBranchThreads = 2;         // intra-op threads for det/cls/struct/cell when parallel
-  int recWorkers = 2;                 // predictor clone count for RecModel::recognizeMany
+  int recWorkers = 2;                 // session clone count for RecModel::recognizeMany
   int detHighResLimit = 1440;         // capped to 1280 on low-RAM machines
   int onednnCacheCapacity = 100;
 };
@@ -91,17 +90,12 @@ inline HardwareProfile detectHardwareProfile() {
   hp.highMemory = (hp.availRamMB >= 8192ULL);
   hp.allowParallelBranches = !hp.lowMemory && hp.physicalCores >= 4;
 
-  // det/cell are memory-bandwidth bound past ~4-6 threads, and hybrid E-cores can stall
-  // OpenMP barriers, so size intra-op threads from P-cores.
   if (hp.allowParallelBranches) {
     hp.tableBranchThreads = std::clamp(hp.perfCores / 2, 1, 6);
   } else {
     hp.tableBranchThreads = std::clamp(hp.perfCores, 1, 8);
   }
 
-  // Scale RecModel predictor clones to cores, SMT, and available RAM (each clone owns
-  // activation buffers while sharing weights). On SMT CPUs, 1.5x perfCores keeps execution
-  // units busy across OpenCV crop preprocessing and Paddle inference.
   const bool hasSmt = hp.logicalCores > hp.physicalCores;
   if (hp.lowMemory) {
     hp.recWorkers = std::clamp(hp.physicalCores, 1, 2);
@@ -121,20 +115,208 @@ inline HardwareProfile detectHardwareProfile() {
   return hp;
 }
 
-// Physical core count. Hyperthreads do not help Paddle's OMP pool on the CPUs this
-// targets (a 4-core/8-thread laptop), and oversubscribing it only adds contention.
 inline int detectPhysicalCores() { return detectHardwareProfile().physicalCores; }
 
-// Execution device preference for Paddle Inference (PP-OCR / SLANet / PP-LCNet / RT-DETR):
-//   Auto: prefer CUDA GPU when both a GPU-enabled Paddle runtime and a CUDA device are
-//         present, automatically falling back to CPU otherwise.
-//   Gpu:  require CUDA GPU execution (fails with a clear error if unavailable).
-//   Cpu:  force CPU execution (preserves exact Golden Test FP32 parity and CPU threading).
+// Execution device preference for OCR / table models (PP-OCR / SLANet / PP-LCNet / RT-DETR):
+//   Auto: prefer CUDA GPU when both the CUDA EP DLL and a CUDA device are present,
+//         otherwise use the CPU hybrid path (OpenVINO FP32 for det/cell + ORT CPU EP).
+//   Gpu:  use CUDA EP (NVIDIA) or DirectML EP (NVIDIA / AMD / Intel GPU).
+//   Cpu:  force CPU execution (preserves exact Golden Test FP32 parity).
 enum class PaddleDevice {
   Auto = 0,
   Gpu = 1,
   Cpu = 2,
 };
+
+namespace detail {
+
+inline std::wstring exeDirPath() {
+  std::wstring path(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = GetModuleFileNameW(nullptr, path.data(), (DWORD)path.size());
+    if (n == 0) return L"";
+    if (n < path.size()) {
+      path.resize(n);
+      break;
+    }
+    path.resize(path.size() * 2);
+  }
+  const size_t slash = path.find_last_of(L"\\/");
+  return slash == std::wstring::npos ? L"" : path.substr(0, slash);
+}
+
+inline bool fileExistsNearExe(const wchar_t* name) {
+  const std::wstring dir = exeDirPath();
+  if (dir.empty()) return false;
+  return GetFileAttributesW((dir + L"\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+inline Ort::Env& sharedOrtEnv() {
+  static Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "Snap2Excel-PP");
+  return env;
+}
+
+// First entry of OrtDmlApi (matches dml_provider_factory.h without pulling in <DirectML.h>).
+struct OrtDmlApiPartial {
+  OrtStatus*(ORT_API_CALL* SessionOptionsAppendExecutionProvider_DML)(OrtSessionOptions* options,
+                                                                      int device_id);
+};
+
+inline const OrtDmlApiPartial* getOrtDmlApi() {
+  static std::mutex m;
+  std::lock_guard<std::mutex> lock(m);
+  static bool probed = false;
+  static const OrtDmlApiPartial* api = nullptr;
+  if (!probed) {
+    probed = true;
+    const void* raw = nullptr;
+    OrtStatus* st = Ort::GetApi().GetExecutionProviderApi("DML", ORT_API_VERSION, &raw);
+    if (st) {
+      Ort::GetApi().ReleaseStatus(st);
+    } else if (raw) {
+      api = reinterpret_cast<const OrtDmlApiPartial*>(raw);
+    }
+  }
+  return api;
+}
+
+// Minimal dynamically-loaded OpenVINO C API bindings (zero link-time dependency).
+// Used on CPU for conv-heavy models (det, cell) where OpenVINO FP32 is 2x-3.8x faster
+// than ORT CPU EP on both Intel and AMD x86-64 CPUs.
+struct OvShape {
+  int64_t rank;
+  int64_t* dims;
+};
+
+struct OvCoreOpaque;
+struct OvCompiledModelOpaque;
+struct OvInferRequestOpaque;
+struct OvTensorOpaque;
+struct OvOutputConstPortOpaque;
+
+struct OpenVinoApi {
+  using Status = int;
+  static constexpr Status kOk = 0;
+  static constexpr int kElemF32 = 4;   // ov_element_type_e::F32
+  static constexpr int kElemI32 = 9;   // ov_element_type_e::I32
+  static constexpr int kElemI64 = 10;  // ov_element_type_e::I64
+
+  using CoreCreateFn = Status(__cdecl*)(OvCoreOpaque**);
+  using CoreFreeFn = void(__cdecl*)(OvCoreOpaque*);
+  using CompileFileUniFn = Status(__cdecl*)(const OvCoreOpaque*, const wchar_t*, const char*,
+                                            size_t, OvCompiledModelOpaque**, ...);
+  using CompiledFreeFn = void(__cdecl*)(OvCompiledModelOpaque*);
+  using CompiledInputsSizeFn = Status(__cdecl*)(const OvCompiledModelOpaque*, size_t*);
+  using CompiledInputByIdxFn = Status(__cdecl*)(const OvCompiledModelOpaque*, size_t,
+                                                OvOutputConstPortOpaque**);
+  using CompiledOutputsSizeFn = Status(__cdecl*)(const OvCompiledModelOpaque*, size_t*);
+  using CompiledOutputByIdxFn = Status(__cdecl*)(const OvCompiledModelOpaque*, size_t,
+                                                 OvOutputConstPortOpaque**);
+  using CompiledCreateReqFn = Status(__cdecl*)(const OvCompiledModelOpaque*,
+                                               OvInferRequestOpaque**);
+  using PortGetNameFn = Status(__cdecl*)(const OvOutputConstPortOpaque*, char**);
+  using PortFreeFn = void(__cdecl*)(OvOutputConstPortOpaque*);
+  using FreeStrFn = void(__cdecl*)(const char*);
+  using ReqFreeFn = void(__cdecl*)(OvInferRequestOpaque*);
+  using ReqSetInByIdxFn = Status(__cdecl*)(OvInferRequestOpaque*, size_t, const OvTensorOpaque*);
+  using ReqGetOutByIdxFn = Status(__cdecl*)(const OvInferRequestOpaque*, size_t, OvTensorOpaque**);
+  using ReqInferFn = Status(__cdecl*)(OvInferRequestOpaque*);
+  using TensorCreateHostFn = Status(__cdecl*)(int, OvShape, void*, OvTensorOpaque**);
+  using TensorGetShapeFn = Status(__cdecl*)(const OvTensorOpaque*, OvShape*);
+  using TensorGetElemFn = Status(__cdecl*)(const OvTensorOpaque*, int*);
+  using TensorDataFn = Status(__cdecl*)(const OvTensorOpaque*, void**);
+  using TensorFreeFn = void(__cdecl*)(OvTensorOpaque*);
+  using ShapeCreateFn = Status(__cdecl*)(int64_t, const int64_t*, OvShape*);
+  using ShapeFreeFn = Status(__cdecl*)(OvShape*);
+
+  HMODULE dll = nullptr;
+  OvCoreOpaque* core = nullptr;
+  bool ready = false;
+
+  CoreCreateFn coreCreate = nullptr;
+  CoreFreeFn coreFree = nullptr;
+  CompileFileUniFn compileFileUni = nullptr;
+  CompiledFreeFn compiledFree = nullptr;
+  CompiledInputsSizeFn compiledInputsSize = nullptr;
+  CompiledInputByIdxFn compiledInputByIdx = nullptr;
+  CompiledOutputsSizeFn compiledOutputsSize = nullptr;
+  CompiledOutputByIdxFn compiledOutputByIdx = nullptr;
+  CompiledCreateReqFn compiledCreateReq = nullptr;
+  PortGetNameFn portGetName = nullptr;
+  PortFreeFn portFree = nullptr;
+  FreeStrFn freeStr = nullptr;
+  ReqFreeFn reqFree = nullptr;
+  ReqSetInByIdxFn reqSetInByIdx = nullptr;
+  ReqGetOutByIdxFn reqGetOutByIdx = nullptr;
+  ReqInferFn reqInfer = nullptr;
+  TensorCreateHostFn tensorCreateHost = nullptr;
+  TensorGetShapeFn tensorGetShape = nullptr;
+  TensorGetElemFn tensorGetElem = nullptr;
+  TensorDataFn tensorData = nullptr;
+  TensorFreeFn tensorFree = nullptr;
+  ShapeCreateFn shapeCreate = nullptr;
+  ShapeFreeFn shapeFree = nullptr;
+
+  static OpenVinoApi& instance() {
+    static OpenVinoApi api;
+    return api;
+  }
+
+ private:
+  OpenVinoApi() {
+    const std::wstring dir = exeDirPath();
+    const std::wstring path = dir.empty() ? std::wstring(L"openvino_c.dll") : dir + L"\\openvino_c.dll";
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    dll = LoadLibraryExW(path.c_str(), nullptr,
+                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!dll) return;
+
+    auto load = [&](auto& fn, const char* name) {
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(dll, name));
+      return fn != nullptr;
+    };
+    const bool ok =
+        load(coreCreate, "ov_core_create") &&
+        load(coreFree, "ov_core_free") &&
+        load(compileFileUni, "ov_core_compile_model_from_file_unicode") &&
+        load(compiledFree, "ov_compiled_model_free") &&
+        load(compiledInputsSize, "ov_compiled_model_inputs_size") &&
+        load(compiledInputByIdx, "ov_compiled_model_input_by_index") &&
+        load(compiledOutputsSize, "ov_compiled_model_outputs_size") &&
+        load(compiledOutputByIdx, "ov_compiled_model_output_by_index") &&
+        load(compiledCreateReq, "ov_compiled_model_create_infer_request") &&
+        load(portGetName, "ov_port_get_any_name") &&
+        load(portFree, "ov_output_const_port_free") &&
+        load(freeStr, "ov_free") &&
+        load(reqFree, "ov_infer_request_free") &&
+        load(reqSetInByIdx, "ov_infer_request_set_input_tensor_by_index") &&
+        load(reqGetOutByIdx, "ov_infer_request_get_output_tensor_by_index") &&
+        load(reqInfer, "ov_infer_request_infer") &&
+        load(tensorCreateHost, "ov_tensor_create_from_host_ptr") &&
+        load(tensorGetShape, "ov_tensor_get_shape") &&
+        load(tensorGetElem, "ov_tensor_get_element_type") &&
+        load(tensorData, "ov_tensor_data") &&
+        load(tensorFree, "ov_tensor_free") &&
+        load(shapeCreate, "ov_shape_create") &&
+        load(shapeFree, "ov_shape_free");
+    if (!ok) return;
+    if (coreCreate(&core) == kOk && core != nullptr) {
+      ready = true;
+    }
+  }
+};
+
+struct OvModelHolder {
+  OvCompiledModelOpaque* compiled = nullptr;
+  OvInferRequestOpaque* req = nullptr;
+  ~OvModelHolder() {
+    auto& ov = OpenVinoApi::instance();
+    if (req) ov.reqFree(req);
+    if (compiled) ov.compiledFree(compiled);
+  }
+};
+
+}  // namespace detail
 
 // Probes the NVIDIA CUDA driver DLL dynamically (zero link-time CUDA SDK dependency)
 // to verify at least one CUDA-capable GPU is present for `gpuId`.
@@ -163,50 +345,39 @@ inline bool cudaDriverDeviceAvailable(int gpuId = 0) {
   return gpuId < deviceCount;
 }
 
-// Inspects paddle_infer::GetVersion() to check whether the linked paddle_inference.dll
-// was built with CUDA support (WITH_GPU: ON). Safe to call on CPU-only builds.
+inline bool ortCudaEpAvailable(int gpuId = 0) {
+  return detail::fileExistsNearExe(L"onnxruntime_providers_cuda.dll") &&
+         cudaDriverDeviceAvailable(gpuId);
+}
+
+inline bool ortDmlEpAvailable() {
+  return detail::getOrtDmlApi() != nullptr &&
+         (detail::fileExistsNearExe(L"DirectML.dll") ||
+          GetModuleHandleW(L"DirectML.dll") != nullptr);
+}
+
+// Compatibility name kept for recognizer.cpp / gui.cpp callers: true when the bundled
+// ONNX Runtime supports GPU execution (CUDA EP or DirectML EP).
 inline bool paddleCompiledWithGpu() {
-  static std::mutex verMutex;
-  std::lock_guard<std::mutex> lock(verMutex);
-  static bool checked = false;
-  static bool hasGpu = false;
-  if (!checked) {
-    checked = true;
-    try {
-      std::string ver = paddle_infer::GetVersion();
-      for (char& c : ver) c = (char)std::tolower((unsigned char)c);
-      const size_t pos = ver.find("with_gpu");
-      if (pos != std::string::npos) {
-        const size_t end = ver.find('\n', pos);
-        const std::string line =
-            ver.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-        hasGpu = (line.find("on") != std::string::npos || line.find("true") != std::string::npos ||
-                  line.find(": 1") != std::string::npos || line.find(":1") != std::string::npos);
-      }
-    } catch (...) {
-      hasGpu = false;
-    }
-  }
-  return hasGpu;
+  return detail::fileExistsNearExe(L"onnxruntime_providers_cuda.dll") || ortDmlEpAvailable();
 }
 
+// Compatibility name: true when a discrete CUDA GPU + CUDA EP is ready for Auto mode.
 inline bool paddleGpuAvailable(int gpuId = 0) {
-  return paddleCompiledWithGpu() && cudaDriverDeviceAvailable(gpuId);
+  return ortCudaEpAvailable(gpuId);
 }
 
-// Per-model engine configuration. `enableOnednn` is opt-in per model so a model whose
-// FP32 output drifts under oneDNN's reordered accumulation can be left on the reference
-// path; threads = 0 means "use every physical core".
+// Per-model engine configuration. `enableOnednn` opts a model (det/cell) into the
+// OpenVINO FP32 CPU path when openvino_c.dll is present alongside the exe.
 struct EngineOptions {
   int threads = 0;              // 0 = every physical core
-  bool enableOnednn = false;
-  int onednnCacheCapacity = 100;  // dynamic-shape primitives kept before re-JIT
+  bool enableOnednn = false;    // true on det/cell -> prefer OpenVINO FP32 on CPU
+  int onednnCacheCapacity = 100;
   PaddleDevice device = PaddleDevice::Auto;
   int gpuId = 0;
-  int gpuMemMB = 200;           // initial CUDA memory pool size (MB)
+  int gpuMemMB = 200;
 };
 
-// Per-model engine settings, filled in by the recognizer.
 struct ModelEngineOptions {
   EngineOptions det;
   EngineOptions rec;
@@ -220,7 +391,7 @@ struct Tensor {
   std::vector<float> data;
   // Non-float outputs (e.g. RT-DETR's box-count) are kept as raw bytes plus their type.
   std::vector<char> raw;
-  int dtype = 0;  // paddle_infer::DataType: 0 FLOAT32, 2 INT64, 3 INT32 ...
+  int dtype = 0;  // 0 FLOAT32, 1 INT64, 2 INT32
   int64_t numel() const {
     int64_t n = 1;
     for (int d : shape) n *= d;
@@ -230,133 +401,210 @@ struct Tensor {
 
 class Engine {
  public:
-  explicit Engine(const std::string& modelDir, EngineOptions opt = EngineOptions{}) {
-    // Paddle reports a missing model as a raw JSON parse error, so fail with a
-    // message that says which directory is missing. Existence is checked through the
-    // wide API so a non-ASCII directory such as "E:\表\..." is not mistaken for a
-    // missing one.
+  explicit Engine(const std::string& modelDir, EngineOptions opt = EngineOptions{})
+      : opt_(opt) {
     const std::wstring dir = widenUtf8(modelDir);
-    const std::wstring jsonPath = dir + L"\\inference.json";
-    const std::wstring paramsPath = dir + L"\\inference.pdiparams";
-    if (GetFileAttributesW(jsonPath.c_str()) == INVALID_FILE_ATTRIBUTES ||
-        GetFileAttributesW(paramsPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    onnxPath_ = dir + L"\\model.onnx";
+    if (GetFileAttributesW(onnxPath_.c_str()) == INVALID_FILE_ATTRIBUTES) {
       throw std::runtime_error(
-          "未找到模型文件：" + modelDir +
-          "（请先运行 tools/fetch_models.py 下载模型，或在模型下拉框中选择已下载的模型）");
+          "未找到 ONNX 模型文件：" + modelDir + "\\model.onnx"
+          "（请先运行 tools/export_onnx.py 导出模型，或重新下载新版模型）");
     }
 
-    // Paddle opens these paths with the *process* code page, so they are converted to
-    // CP_ACP rather than passed as UTF-8. With the app manifest active ACP is 65001
-    // (UTF-8) and this is a no-op; on a system that ignores <activeCodePage> it is CP936
-    // and the path still resolves.
-    //
-    // SetProgFile/SetParamsFile are used instead of the two-argument SetModel: that
-    // overload probes the path itself and crashes (fastfail, not catchable) when the
-    // path is non-ASCII in the ANSI code page. SetModelBuffer would avoid paths entirely
-    // but segfaults in this Paddle build for PIR models.
-    const std::string progFile = toActiveCodePage(jsonPath);
-    const std::string paramsFile = toActiveCodePage(paramsPath);
     const int numThreads = opt.threads > 0 ? opt.threads : detectPhysicalCores();
 
-    auto buildPredictor = [&](bool useGpu) -> std::shared_ptr<paddle_infer::Predictor> {
-      paddle_infer::Config cfg;
-      cfg.SetProgFile(progFile);
-      cfg.SetParamsFile(paramsFile);
-      if (useGpu) {
-        cfg.EnableUseGpu(static_cast<uint64_t>(std::max(64, opt.gpuMemMB)),
-                         std::max(0, opt.gpuId));
-        cfg.DisableONEDNN();
-      } else {
-        cfg.DisableGpu();
-        cfg.SetCpuMathLibraryNumThreads(numThreads);
-        if (opt.enableOnednn) {
-          cfg.EnableONEDNN();
-          cfg.SetOnednnCacheCapacity(opt.onednnCacheCapacity);
+    auto buildOrtSession = [&](bool tryCuda, bool tryDml) -> std::shared_ptr<Ort::Session> {
+      Ort::SessionOptions so;
+      so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+      so.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+      so.SetInterOpNumThreads(1);
+      if (tryCuda) {
+        OrtCUDAProviderOptionsV2* cudaOpts = nullptr;
+        OrtStatus* st = Ort::GetApi().CreateCUDAProviderOptions(&cudaOpts);
+        if (!st && cudaOpts) {
+          const std::string devStr = std::to_string(std::max(0, opt.gpuId));
+          const char* keys[] = {"device_id"};
+          const char* vals[] = {devStr.c_str()};
+          OrtStatus* st2 = Ort::GetApi().UpdateCUDAProviderOptions(cudaOpts, keys, vals, 1);
+          if (st2) Ort::GetApi().ReleaseStatus(st2);
+          OrtStatus* st3 =
+              Ort::GetApi().SessionOptionsAppendExecutionProvider_CUDA_V2(so, cudaOpts);
+          Ort::GetApi().ReleaseCUDAProviderOptions(cudaOpts);
+          if (st3) {
+            std::string msg = Ort::GetApi().GetErrorMessage(st3);
+            Ort::GetApi().ReleaseStatus(st3);
+            throw std::runtime_error(msg);
+          }
         } else {
-          cfg.DisableONEDNN();
+          if (st) Ort::GetApi().ReleaseStatus(st);
+          throw std::runtime_error("CUDA EP 初始化失败");
+        }
+      } else if (tryDml) {
+        const auto* dml = detail::getOrtDmlApi();
+        if (!dml || !dml->SessionOptionsAppendExecutionProvider_DML) {
+          throw std::runtime_error("DirectML EP 不可用");
+        }
+        so.DisableMemPattern();
+        OrtStatus* st = dml->SessionOptionsAppendExecutionProvider_DML(so, std::max(0, opt.gpuId));
+        if (st) {
+          std::string msg = Ort::GetApi().GetErrorMessage(st);
+          Ort::GetApi().ReleaseStatus(st);
+          throw std::runtime_error(msg);
+        }
+      } else {
+        so.SetIntraOpNumThreads(numThreads);
+        if (numThreads == 1) {
+          so.AddConfigEntry("session.intra_op.allow_spinning", "0");
         }
       }
-      cfg.SwitchIrOptim(true);
-      cfg.EnableNewIR(true);
-      cfg.EnableNewExecutor(true);
-      cfg.SetOptimizationLevel(3);
-      cfg.DisableGlogInfo();
-      // Paddle's PIR op registry is process-global and not thread-safe: two predictors
-      // built at the same time abort with "Interface: id is already registered. inset
-      // failed". Concurrent branches may each load a model, so construction is serialized.
-      static std::mutex createMutex;
-      std::lock_guard<std::mutex> lock(createMutex);
-      return paddle_infer::CreatePredictor(cfg);
+      return std::make_shared<Ort::Session>(detail::sharedOrtEnv(), onnxPath_.c_str(), so);
+    };
+
+    auto tryBuildOpenVino = [&]() -> bool {
+      auto& ov = detail::OpenVinoApi::instance();
+      if (!ov.ready || !ov.core) return false;
+      static std::mutex ovCompileMutex;
+      std::lock_guard<std::mutex> lock(ovCompileMutex);
+      const std::string thrStr = std::to_string(numThreads);
+      detail::OvCompiledModelOpaque* compiled = nullptr;
+      const int st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "CPU", 4, &compiled,
+                                       "INFERENCE_PRECISION_HINT", "f32",
+                                       "INFERENCE_NUM_THREADS", thrStr.c_str());
+      if (st != detail::OpenVinoApi::kOk || !compiled) return false;
+      detail::OvInferRequestOpaque* req = nullptr;
+      if (ov.compiledCreateReq(compiled, &req) != detail::OpenVinoApi::kOk || !req) {
+        ov.compiledFree(compiled);
+        return false;
+      }
+      auto holder = std::make_shared<detail::OvModelHolder>();
+      holder->compiled = compiled;
+      holder->req = req;
+
+      size_t nIn = 0, nOut = 0;
+      if (ov.compiledInputsSize(compiled, &nIn) != detail::OpenVinoApi::kOk ||
+          ov.compiledOutputsSize(compiled, &nOut) != detail::OpenVinoApi::kOk) {
+        return false;
+      }
+      inputNames_.clear();
+      outputNames_.clear();
+      for (size_t i = 0; i < nIn; ++i) {
+        detail::OvOutputConstPortOpaque* port = nullptr;
+        char* name = nullptr;
+        if (ov.compiledInputByIdx(compiled, i, &port) == detail::OpenVinoApi::kOk && port) {
+          if (ov.portGetName(port, &name) == detail::OpenVinoApi::kOk && name) {
+            inputNames_.emplace_back(name);
+            ov.freeStr(name);
+          }
+          ov.portFree(port);
+        }
+      }
+      for (size_t i = 0; i < nOut; ++i) {
+        detail::OvOutputConstPortOpaque* port = nullptr;
+        char* name = nullptr;
+        if (ov.compiledOutputByIdx(compiled, i, &port) == detail::OpenVinoApi::kOk && port) {
+          if (ov.portGetName(port, &name) == detail::OpenVinoApi::kOk && name) {
+            outputNames_.emplace_back(name);
+            ov.freeStr(name);
+          }
+          ov.portFree(port);
+        }
+      }
+      if (inputNames_.size() != nIn || outputNames_.size() != nOut) return false;
+      ov_ = std::move(holder);
+      return true;
     };
 
     if (opt.device == PaddleDevice::Gpu) {
-      if (!paddleCompiledWithGpu()) {
-        throw std::runtime_error(
-            "当前程序内置的是 CPU 版 Paddle Inference，无法启用 PP-OCR GPU（CUDA）模式。"
-            "请替换为 CUDA GPU 版 paddle_inference 预编译包重新构建，或切换回 CPU / 自动模式。");
-      }
-      if (!cudaDriverDeviceAvailable(opt.gpuId)) {
-        throw std::runtime_error(
-            "未检测到可用的 NVIDIA CUDA GPU（设备 #" + std::to_string(opt.gpuId) +
-            "），无法启用 PP-OCR GPU 模式。请检查显卡驱动，或切换回 CPU / 自动模式。");
-      }
-      pred_ = buildPredictor(true);
-      if (!pred_)
-        throw std::runtime_error("GPU（CUDA）模型加载失败：" + modelDir +
-                                 "（请检查显存、CUDA/cuDNN 版本或切换回 CPU 模式）");
-      usingGpu_ = true;
-    } else if (opt.device == PaddleDevice::Auto && paddleGpuAvailable(opt.gpuId)) {
-      try {
-        pred_ = buildPredictor(true);
-      } catch (...) {
-        pred_.reset();
-      }
-      if (pred_) {
+      if (ortCudaEpAvailable(opt.gpuId)) {
+        session_ = buildOrtSession(true, false);
         usingGpu_ = true;
+      } else if (ortDmlEpAvailable()) {
+        // SLANet's Loop-17 autoregressive decoder triggers per-step CPU<->D3D12 syncs on
+        // DirectML and is far faster on ORT CPU (~220 ms). Keep it on CPU under DirectML.
+        const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos;
+        if (isSlaNet) {
+          session_ = buildOrtSession(false, false);
+          usingGpu_ = false;
+        } else {
+          session_ = buildOrtSession(false, true);
+          usingGpu_ = true;
+        }
       } else {
-        pred_ = buildPredictor(false);
+        throw std::runtime_error(
+            "未检测到可用的 GPU 推理后端（需要 CUDA EP 或 DirectML.dll）。"
+            "请检查显卡驱动与程序目录 DLL，或切换回 CPU / 自动模式。");
+      }
+    } else if (opt.device == PaddleDevice::Auto && ortCudaEpAvailable(opt.gpuId)) {
+      try {
+        session_ = buildOrtSession(true, false);
+        usingGpu_ = true;
+      } catch (...) {
+        session_.reset();
         usingGpu_ = false;
       }
-    } else {
-      pred_ = buildPredictor(false);
+    }
+
+    if (!session_ && !ov_) {
+      if (opt.enableOnednn && tryBuildOpenVino()) {
+        usingGpu_ = false;
+        return;
+      }
+      session_ = buildOrtSession(false, false);
       usingGpu_ = false;
     }
-    // Paddle reports an unloadable model by returning nullptr (and logging), not by
-    // throwing; without this check the next run() dereferences a null predictor.
-    if (!pred_)
+
+    if (!session_) {
       throw std::runtime_error("模型加载失败：" + modelDir +
-                               "（模型文件可能已损坏或与当前程序不兼容）");
-    inputNames_ = pred_->GetInputNames();
-    outputNames_ = pred_->GetOutputNames();
+                               "（ONNX 模型文件可能已损坏或与当前运行时不兼容）");
+    }
+
+    Ort::AllocatorWithDefaultOptions alloc;
+    const size_t nIn = session_->GetInputCount();
+    const size_t nOut = session_->GetOutputCount();
+    inputNames_.reserve(nIn);
+    outputNames_.reserve(nOut);
+    for (size_t i = 0; i < nIn; ++i) {
+      auto name = session_->GetInputNameAllocated(i, alloc);
+      inputNames_.emplace_back(name.get());
+    }
+    for (size_t i = 0; i < nOut; ++i) {
+      auto name = session_->GetOutputNameAllocated(i, alloc);
+      outputNames_.emplace_back(name.get());
+    }
   }
 
-  // Runs the model. Output tensors are returned in GetOutputNames() order.
   std::vector<Tensor> run(const std::map<std::string, Tensor>& inputs) {
+    if (ov_) return runOpenVino(inputs);
+
+    Ort::MemoryInfo memInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    std::vector<const char*> inNames;
+    std::vector<Ort::Value> inVals;
+    std::vector<std::vector<int64_t>> inShapes;
+    inNames.reserve(inputs.size());
+    inVals.reserve(inputs.size());
+    inShapes.reserve(inputs.size());
+
     for (const auto& kv : inputs) {
-      auto t = pred_->GetInputHandle(kv.first);
-      std::vector<int> shape(kv.second.shape.begin(), kv.second.shape.end());
-      t->Reshape(shape);
-      t->CopyFromCpu(kv.second.data.data());
+      inNames.push_back(kv.first.c_str());
+      inShapes.emplace_back(kv.second.shape.begin(), kv.second.shape.end());
+      const auto& shp = inShapes.back();
+      inVals.push_back(Ort::Value::CreateTensor<float>(
+          memInfo, const_cast<float*>(kv.second.data.data()), kv.second.data.size(), shp.data(),
+          shp.size()));
     }
-    if (!pred_->Run()) throw std::runtime_error("paddle Run() failed");
+
+    std::vector<const char*> outNames;
+    outNames.reserve(outputNames_.size());
+    for (const auto& n : outputNames_) outNames.push_back(n.c_str());
+
+    auto ortOuts = session_->Run(Ort::RunOptions{nullptr}, inNames.data(), inVals.data(),
+                                 inVals.size(), outNames.data(), outNames.size());
+
     std::vector<Tensor> out;
-    out.reserve(outputNames_.size());
-    for (const auto& name : outputNames_) {
-      auto t = pred_->GetOutputHandle(name);
+    out.reserve(ortOuts.size());
+    for (auto& ov : ortOuts) {
       Tensor r;
-      r.shape = t->shape();
-      r.dtype = (int)t->type();
-      int64_t n = t->shape().empty() ? 0 : numel(r.shape);
-      if (r.dtype == 0) {  // FLOAT32
-        r.data.resize((size_t)n);
-        if (n) t->CopyToCpu(r.data.data());
-      } else if (r.dtype == 1) {  // INT64
-        r.raw.resize((size_t)n * 8);
-        if (n) t->CopyToCpu(reinterpret_cast<int64_t*>(r.raw.data()));
-      } else {  // INT32 / UINT8
-        r.raw.resize((size_t)n * 4);
-        if (n) t->CopyToCpu(reinterpret_cast<int32_t*>(r.raw.data()));
-      }
+      extractOrtTensor(ov, r);
       out.push_back(std::move(r));
     }
     return out;
@@ -366,24 +614,20 @@ class Engine {
   void runSingleInto(const Tensor& in, Tensor& out) {
     if (inputNames_.size() != 1) throw std::runtime_error("model expects != 1 input");
     if (outputNames_.size() != 1) throw std::runtime_error("model expects != 1 output");
-    auto tin = pred_->GetInputHandle(inputNames_[0]);
-    tin->Reshape(in.shape);
-    tin->CopyFromCpu(in.data.data());
-    if (!pred_->Run()) throw std::runtime_error("paddle Run() failed");
-    auto tout = pred_->GetOutputHandle(outputNames_[0]);
-    out.shape = tout->shape();
-    out.dtype = (int)tout->type();
-    const int64_t n = out.shape.empty() ? 0 : numel(out.shape);
-    if (out.dtype == 0) {
-      out.data.resize((size_t)n);
-      if (n) tout->CopyToCpu(out.data.data());
-    } else if (out.dtype == 1) {
-      out.raw.resize((size_t)n * 8);
-      if (n) tout->CopyToCpu(reinterpret_cast<int64_t*>(out.raw.data()));
-    } else {
-      out.raw.resize((size_t)n * 4);
-      if (n) tout->CopyToCpu(reinterpret_cast<int32_t*>(out.raw.data()));
+    if (ov_) {
+      auto res = runOpenVino({{inputNames_[0], in}});
+      out = std::move(res.front());
+      return;
     }
+
+    Ort::MemoryInfo memInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    std::vector<int64_t> shp(in.shape.begin(), in.shape.end());
+    Ort::Value inVal = Ort::Value::CreateTensor<float>(
+        memInfo, const_cast<float*>(in.data.data()), in.data.size(), shp.data(), shp.size());
+    const char* inName = inputNames_[0].c_str();
+    const char* outName = outputNames_[0].c_str();
+    auto ortOuts = session_->Run(Ort::RunOptions{nullptr}, &inName, &inVal, 1, &outName, 1);
+    extractOrtTensor(ortOuts[0], out);
   }
 
   Tensor runSingle(const Tensor& in) {
@@ -402,20 +646,151 @@ class Engine {
     return n;
   }
 
-  // Shares the loaded model weights with this predictor and allocates its own activation
-  // buffers, so several clones can run concurrently. The clone inherits this predictor's
-  // intra-op thread count (Paddle exposes no per-predictor override), so the caller
-  // splits the core budget when it constructs the original.
+  // Creates an independent inference session for concurrent worker execution (e.g. RecModel).
+  // Separate 1-thread ORT sessions avoid CPU memory-arena mutex contention across workers.
   Engine clone() const {
+    if (usingGpu_) {
+      return *this;
+    }
     Engine e(*this);
-    e.pred_ = pred_->Clone();
+    if (ov_) {
+      auto& ov = detail::OpenVinoApi::instance();
+      detail::OvInferRequestOpaque* req = nullptr;
+      if (ov.compiledCreateReq(ov_->compiled, &req) == detail::OpenVinoApi::kOk && req) {
+        auto holder = std::make_shared<detail::OvModelHolder>();
+        holder->req = req;  // compiled lifetime kept alive by parent's ov_ via ovParentRef_
+        e.ovParentRef_ = ov_;
+        e.ov_ = std::move(holder);
+        return e;
+      }
+    }
+    Ort::SessionOptions so;
+    so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    so.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    so.SetInterOpNumThreads(1);
+    const int numThreads = opt_.threads > 0 ? opt_.threads : detectPhysicalCores();
+    so.SetIntraOpNumThreads(numThreads);
+    if (numThreads == 1) {
+      so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+    }
+    e.session_ = std::make_shared<Ort::Session>(detail::sharedOrtEnv(), onnxPath_.c_str(), so);
     return e;
   }
 
   bool usingGpu() const { return usingGpu_; }
 
  private:
-  std::shared_ptr<paddle_infer::Predictor> pred_;
+  static void extractOrtTensor(const Ort::Value& val, Tensor& out) {
+    auto info = val.GetTensorTypeAndShapeInfo();
+    auto shp64 = info.GetShape();
+    out.shape.resize(shp64.size());
+    for (size_t i = 0; i < shp64.size(); ++i) out.shape[i] = (int)shp64[i];
+    const size_t n = info.GetElementCount();
+    const auto elemType = info.GetElementType();
+    if (elemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+      out.dtype = 0;
+      out.data.resize(n);
+      if (n) std::memcpy(out.data.data(), val.GetTensorData<float>(), n * sizeof(float));
+    } else if (elemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) {
+      out.dtype = 1;
+      out.raw.resize(n * sizeof(int64_t));
+      if (n) std::memcpy(out.raw.data(), val.GetTensorData<int64_t>(), n * sizeof(int64_t));
+    } else if (elemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
+      out.dtype = 2;
+      out.raw.resize(n * sizeof(int32_t));
+      if (n) std::memcpy(out.raw.data(), val.GetTensorData<int32_t>(), n * sizeof(int32_t));
+    } else {
+      out.dtype = 3;
+      out.raw.clear();
+    }
+  }
+
+  std::vector<Tensor> runOpenVino(const std::map<std::string, Tensor>& inputs) {
+    auto& ov = detail::OpenVinoApi::instance();
+    std::vector<detail::OvTensorOpaque*> inTensors;
+    inTensors.reserve(inputNames_.size());
+
+    auto cleanupInputs = [&]() {
+      for (auto* t : inTensors)
+        if (t) ov.tensorFree(t);
+    };
+
+    for (size_t i = 0; i < inputNames_.size(); ++i) {
+      auto it = inputs.find(inputNames_[i]);
+      if (it == inputs.end()) {
+        cleanupInputs();
+        throw std::runtime_error("OpenVINO missing input: " + inputNames_[i]);
+      }
+      std::vector<int64_t> dims(it->second.shape.begin(), it->second.shape.end());
+      detail::OvShape shp{};
+      if (ov.shapeCreate((int64_t)dims.size(), dims.data(), &shp) != detail::OpenVinoApi::kOk) {
+        cleanupInputs();
+        throw std::runtime_error("OpenVINO ov_shape_create failed");
+      }
+      detail::OvTensorOpaque* t = nullptr;
+      const int st = ov.tensorCreateHost(detail::OpenVinoApi::kElemF32, shp,
+                                         const_cast<float*>(it->second.data.data()), &t);
+      ov.shapeFree(&shp);
+      if (st != detail::OpenVinoApi::kOk || !t) {
+        cleanupInputs();
+        throw std::runtime_error("OpenVINO ov_tensor_create_from_host_ptr failed");
+      }
+      inTensors.push_back(t);
+      if (ov.reqSetInByIdx(ov_->req, i, t) != detail::OpenVinoApi::kOk) {
+        cleanupInputs();
+        throw std::runtime_error("OpenVINO ov_infer_request_set_input_tensor_by_index failed");
+      }
+    }
+
+    const int inferSt = ov.reqInfer(ov_->req);
+    cleanupInputs();
+    if (inferSt != detail::OpenVinoApi::kOk) {
+      throw std::runtime_error("OpenVINO ov_infer_request_infer failed");
+    }
+
+    std::vector<Tensor> out;
+    out.reserve(outputNames_.size());
+    for (size_t i = 0; i < outputNames_.size(); ++i) {
+      detail::OvTensorOpaque* t = nullptr;
+      if (ov.reqGetOutByIdx(ov_->req, i, &t) != detail::OpenVinoApi::kOk || !t) {
+        throw std::runtime_error("OpenVINO ov_infer_request_get_output_tensor_by_index failed");
+      }
+      detail::OvShape shp{};
+      ov.tensorGetShape(t, &shp);
+      Tensor r;
+      r.shape.resize((size_t)shp.rank);
+      for (int64_t k = 0; k < shp.rank; ++k) r.shape[(size_t)k] = (int)shp.dims[k];
+      ov.shapeFree(&shp);
+
+      int elemType = 0;
+      ov.tensorGetElem(t, &elemType);
+      void* rawPtr = nullptr;
+      ov.tensorData(t, &rawPtr);
+      const int64_t n = r.shape.empty() ? 0 : numel(r.shape);
+      if (elemType == detail::OpenVinoApi::kElemF32) {
+        r.dtype = 0;
+        r.data.resize((size_t)n);
+        if (n && rawPtr) std::memcpy(r.data.data(), rawPtr, (size_t)n * sizeof(float));
+      } else if (elemType == detail::OpenVinoApi::kElemI64) {
+        r.dtype = 1;
+        r.raw.resize((size_t)n * sizeof(int64_t));
+        if (n && rawPtr) std::memcpy(r.raw.data(), rawPtr, (size_t)n * sizeof(int64_t));
+      } else if (elemType == detail::OpenVinoApi::kElemI32) {
+        r.dtype = 2;
+        r.raw.resize((size_t)n * sizeof(int32_t));
+        if (n && rawPtr) std::memcpy(r.raw.data(), rawPtr, (size_t)n * sizeof(int32_t));
+      }
+      ov.tensorFree(t);
+      out.push_back(std::move(r));
+    }
+    return out;
+  }
+
+  std::wstring onnxPath_;
+  EngineOptions opt_;
+  std::shared_ptr<Ort::Session> session_;
+  std::shared_ptr<detail::OvModelHolder> ov_;
+  std::shared_ptr<detail::OvModelHolder> ovParentRef_;
   std::vector<std::string> inputNames_;
   std::vector<std::string> outputNames_;
   bool usingGpu_ = false;

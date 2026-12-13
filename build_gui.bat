@@ -53,7 +53,7 @@ if exist "third_party\llama\include\llama.h" if exist "third_party\llama\include
 )
 cl /nologo /std:c++17 /EHsc /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /utf-8 /DUNICODE /D_UNICODE %LLAMA_CFLAGS% ^
   /I"src" /I"third_party" ^
-  /I"third_party\paddle\include" ^
+  /I"third_party\onnxruntime\include" ^
   /I"third_party\opencv5_install\include" ^
   /I"third_party\pdfium\include" ^
   /Fo:build\ /Fd:build\vc_gui.pdb ^
@@ -66,10 +66,10 @@ cl /nologo /MT /Fe:build\Snap2Excel-PP.exe ^
   build\gui.obj build\model_fetch.obj build\mirror_fetch.obj build\recognizer.obj build\mineru_table.obj build\mineru_vlm.obj build\cloud_ocr.obj build\tencent_ocr.obj build\pdf_render.obj build\pdf_text.obj build\clipper.obj ^
   build\miniz.obj build\microtar.obj ^
   build\app.res ^
-  /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /WX /DELAYLOAD:paddle_inference.dll %LLAMA_LFLAGS% delayimp.lib /LIBPATH:"third_party\paddle\lib" ^
+  /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /WX /DELAYLOAD:onnxruntime.dll %LLAMA_LFLAGS% delayimp.lib /LIBPATH:"third_party\onnxruntime\lib" ^
   /LIBPATH:"third_party\opencv5_install\x64\vc17\staticlib" ^
   /LIBPATH:"third_party\pdfium\lib" ^
-  paddle_inference.lib common.lib phi.lib ^
+  onnxruntime.lib ^
   opencv_imgcodecs500.lib opencv_imgproc500.lib opencv_geometry500.lib opencv_flann500.lib opencv_features500.lib opencv_core500.lib ^
   libjpeg-turbo.lib libpng.lib zlib.lib libclapack.lib winhttp.lib windowscodecs.lib bcrypt.lib ^
   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib comctl32.lib comdlg32.lib d2d1.lib dwrite.lib windowscodecs.lib crypt32.lib runtimeobject.lib shcore.lib ^
@@ -90,40 +90,10 @@ if exist third_party\llama\bin (
   echo [OK] llama.cpp VLM runtime: loader DLLs in build\, full runtime in build\llama
 )
 
-rem --- Ship the Paddle Inference runtime next to the exes -----------------------
-rem The prebuilt package's own DLLs (paddle_inference/phi/common) and the oneDNN/MKL
-rem runtimes it needs must sit beside the exe. Copying them here means a fresh checkout
-rem (where build\ starts empty) still produces a runnable bundle instead of relying on
-rem stale files from a previous build.
-copy /y third_party\paddle\lib\paddle_inference.dll build\ >nul
-copy /y third_party\paddle\lib\phi.dll build\ >nul
-copy /y third_party\paddle\lib\common.dll build\ >nul
-if exist third_party\third_party\install\onednn\lib\mkldnn.dll copy /y third_party\third_party\install\onednn\lib\mkldnn.dll build\ >nul
-if exist third_party\third_party\install\mklml\lib\mklml.dll copy /y third_party\third_party\install\mklml\lib\mklml.dll build\ >nul
-if exist third_party\third_party\install\mklml\lib\libiomp5md.dll copy /y third_party\third_party\install\mklml\lib\libiomp5md.dll build\ >nul
-if exist third_party\cuda\bin (
-  xcopy /y /q third_party\cuda\bin\*.dll build\ >nul
-  echo [OK] CUDA/cuDNN runtime DLLs copied next to the exe
+rem --- Ship the ONNX Runtime + optional OpenVINO CPU runtime next to the exes ---
+xcopy /y /q third_party\onnxruntime\bin\*.dll build\ >nul
+if exist third_party\openvino\bin (
+  xcopy /y /q third_party\openvino\bin\*.dll build\ >nul
+  echo [OK] OpenVINO CPU runtime DLLs copied next to the exe
 )
-echo [OK] Paddle runtime DLLs copied next to the exe
-
-rem --- Ship the VC++ OpenMP runtime app-local -----------------------------------
-rem mkldnn.dll (pulled in by paddle_inference.dll) imports VCOMP140.DLL from the VC++
-rem Redistributable, which is not part of Windows. A missing or mismatched copy on the
-rem user's machine makes the process fail at load with 0xC0000142
-rem (STATUS_DLL_INIT_FAILED, "应用程序无法正常启动"). Copying the redistributable DLL
-rem next to the exe makes the app self-contained and takes precedence over a broken
-rem System32 copy. This file may be redistributed with the app.
-rem A missing copy is a hard error: without it mkldnn.dll fails to load on machines that
-rem have no matching VC++ Redistributable, which is exactly the 0xc0000142 this build is
-rem meant to prevent. Refuse to finish rather than silently produce a broken bundle.
-set "VC_OMP="
-if defined VCToolsRedistDir for /d %%d in ("%VCToolsRedistDir%x64\*OpenMP*") do set "VC_OMP=%%~d\vcomp140.dll"
-if not defined VC_OMP (
-  echo [X] vcomp140.dll not found under the VC++ Redistributable ^(VCToolsRedistDir^).
-  echo     mkldnn.dll needs it at runtime; the app would fail with 0xC0000142.
-  echo     Run this script from a Developer Command Prompt or set VCVARS64.
-  exit /b 1
-)
-copy /y "%VC_OMP%" build\ >nul
-echo [OK] vcomp140.dll copied next to the exe
+echo [OK] ONNX Runtime / DirectML DLLs copied next to the exe

@@ -25,13 +25,16 @@ import sys
 
 REQUIRED = [
     "Snap2Excel-PP.exe",
-    "paddle_inference.dll",
-    "phi.dll",
-    "common.dll",
-    "mkldnn.dll",
-    "mklml.dll",
-    "libiomp5md.dll",
-    "vcomp140.dll",
+    "onnxruntime.dll",
+    "onnxruntime_providers_shared.dll",
+    "DirectML.dll",
+    "openvino_c.dll",
+    "openvino.dll",
+    "openvino_intel_cpu_plugin.dll",
+    "openvino_onnx_frontend.dll",
+    "tbb12.dll",
+    "tbbbind_2_5.dll",
+    "tbbmalloc.dll",
     "pdfium.dll",
     "ggml.dll",
     "ggml-base.dll",
@@ -43,7 +46,7 @@ REQUIRED = [
     "VCRUNTIME140_1.dll",
 ]
 EXES = ["Snap2Excel-PP.exe"]
-DELAYED_DLL = b"paddle_inference.dll"
+DELAYED_DLL = b"onnxruntime.dll"
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 PE32_PLUS_MAGIC = 0x20B
@@ -198,13 +201,13 @@ def main():
             failures += 1
             continue
         if DELAYED_DLL in regular:
-            print(f"[X] {name}: still statically imports paddle_inference.dll")
+            print(f"[X] {name}: still statically imports {DELAYED_DLL.decode()}")
             failures += 1
         if DELAYED_DLL not in delayed:
-            print(f"[X] {name}: paddle_inference.dll is not in the delay import table")
+            print(f"[X] {name}: {DELAYED_DLL.decode()} is not in the delay import table")
             failures += 1
         if DELAYED_DLL not in regular and DELAYED_DLL in delayed:
-            print(f"[ok] {name}: delay-loads paddle_inference.dll")
+            print(f"[ok] {name}: delay-loads {DELAYED_DLL.decode()}")
 
     if failures:
         print(f"{failures} check(s) failed")

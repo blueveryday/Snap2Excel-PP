@@ -639,6 +639,75 @@ class RecModel {
     std::vector<Result> out((size_t)total);
     if (total == 0) return out;
 
+    // On GPU (CUDA / DirectML), sort crops by width and run bucketed mini-batches so
+    // kernel launch overhead is amortized while keeping zero-padding minimal.
+    if (eng_.usingGpu() && total > 1) {
+      std::vector<int> order((size_t)total);
+      std::vector<int> widths((size_t)total);
+      for (int i = 0; i < total; ++i) {
+        order[(size_t)i] = i;
+        widths[(size_t)i] = crops[(size_t)i].empty() ? cfg_.imgW : recPaddedWidth(crops[(size_t)i], cfg_);
+      }
+      std::stable_sort(order.begin(), order.end(),
+                       [&](int a, int b) { return widths[(size_t)a] < widths[(size_t)b]; });
+
+      constexpr int kMaxBatch = 16;
+      Tensor batchIn, batchOut, oneIn;
+      cv::Mat resizedBuf;
+      int doneCount = 0;
+      for (int start = 0; start < total;) {
+        if (cancel && cancel->load()) return {};
+        const int batchEnd = std::min(total, start + kMaxBatch);
+        const int bsz = batchEnd - start;
+        const int rawMaxW = widths[(size_t)order[(size_t)batchEnd - 1]];
+        // Quantize width to a multiple of 64 so GPU EPs (DirectML/CUDA) reuse compiled
+        // kernels across batches instead of recompiling for every distinct crop width.
+        const int maxW = std::min(cfg_.maxImgW, ((rawMaxW + 63) / 64) * 64);
+        const int imgC = cfg_.imgC;
+        const int imgH = cfg_.imgH;
+        const size_t plane = (size_t)imgH * (size_t)maxW;
+        const size_t sampleStride = (size_t)imgC * plane;
+        batchIn.shape = {bsz, imgC, imgH, maxW};
+        batchIn.data.assign((size_t)bsz * sampleStride, 0.0f);
+
+        for (int b = 0; b < bsz; ++b) {
+          const cv::Mat& crop = crops[(size_t)order[(size_t)(start + b)]];
+          if (crop.empty()) continue;
+          RecConfig bcfg = cfg_;
+          bcfg.imgW = maxW;
+          recPreprocessOneInto(crop, bcfg, oneIn, resizedBuf);
+          const int curW = oneIn.shape[3];
+          const size_t curPlane = (size_t)imgH * (size_t)curW;
+          float* dstBase = batchIn.data.data() + (size_t)b * sampleStride;
+          for (int c = 0; c < imgC; ++c) {
+            const float* srcC = oneIn.data.data() + (size_t)c * curPlane;
+            float* dstC = dstBase + (size_t)c * plane;
+            for (int y = 0; y < imgH; ++y) {
+              std::memcpy(dstC + (size_t)y * (size_t)maxW,
+                          srcC + (size_t)y * (size_t)curW,
+                          (size_t)std::min(curW, maxW) * sizeof(float));
+            }
+          }
+        }
+
+        eng_.runSingleInto(batchIn, batchOut);
+        const int T = batchOut.shape[1];
+        const int C = batchOut.shape[2];
+        const size_t outStride = (size_t)T * (size_t)C;
+        for (int b = 0; b < bsz; ++b) {
+          const int origIdx = order[(size_t)(start + b)];
+          if (!crops[(size_t)origIdx].empty()) {
+            out[(size_t)origIdx] =
+                decodeRow(batchOut.data.data() + (size_t)b * outStride, T, C);
+          }
+        }
+        doneCount += bsz;
+        if (onProgress) onProgress(doneCount, total);
+        start = batchEnd;
+      }
+      return out;
+    }
+
     const int workers = std::min(total, std::max(1, workers_));
     if (workers == 1) {
       for (int i = 0; i < total; ++i) {

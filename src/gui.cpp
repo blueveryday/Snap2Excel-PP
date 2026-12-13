@@ -12252,8 +12252,10 @@ std::wstring findModelsDir(const wchar_t* cmdLine) {
   std::wstring probe = utf8ToWide(g_config.auxTableCls);
   if (probe.empty()) probe = L"PP-LCNet_x1_0_table_cls";
   for (const std::wstring& candidate : {dir + L"\\models", dir + L"\\..\\models"}) {
-    if (GetFileAttributesW((candidate + L"\\" + probe + L"\\inference.json").c_str()) !=
-        INVALID_FILE_ATTRIBUTES) {
+    if (GetFileAttributesW((candidate + L"\\" + probe + L"\\model.onnx").c_str()) !=
+            INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW((candidate + L"\\" + probe + L"\\inference.json").c_str()) !=
+            INVALID_FILE_ATTRIBUTES) {
       return candidate;
     }
   }
