@@ -1,6 +1,6 @@
 #pragma once
 // Thread-safe, UTF-8 native logging system for Snap2Excel-PP (CLI and GUI).
-// Writes structured log lines to a rotating file under %LOCALAPPDATA%\Snap2Excel-PP\logs
+// Writes structured log lines to a rotating file under <exeDir>\logs (portable)
 // (or a custom path/directory) and optionally mirrors to stderr / OutputDebugStringW.
 #include <algorithm>
 #include <atomic>
@@ -94,10 +94,6 @@ inline void createDirsRecursiveW(const std::wstring& dir) {
 }
 
 inline std::wstring defaultLogDirW() {
-  std::string localAppData = getEnvUtf8(L"LOCALAPPDATA");
-  if (!localAppData.empty()) {
-    return widenUtf8(localAppData) + L"\\Snap2Excel-PP\\logs";
-  }
   wchar_t exe[MAX_PATH] = L"";
   const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
   if (len > 0 && len < MAX_PATH) {
@@ -105,6 +101,10 @@ inline std::wstring defaultLogDirW() {
     const size_t slash = dir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) dir.resize(slash);
     return dir + L"\\logs";
+  }
+  std::string localAppData = getEnvUtf8(L"LOCALAPPDATA");
+  if (!localAppData.empty()) {
+    return widenUtf8(localAppData) + L"\\Snap2Excel-PP\\logs";
   }
   return L"logs";
 }

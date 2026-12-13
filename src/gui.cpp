@@ -51,6 +51,8 @@
 #include <thread>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "logger.h"
 #include "mineru_vlm.h"
 #include "model_fetch.h"
@@ -58,6 +60,7 @@
 #include "pdf_render.h"
 #include "recognizer.h"
 #include "runtime_check.h"
+#include "win_path.h"
 #include "xlsx.h"
 
 #include "../resources/app_version.h"
@@ -134,53 +137,22 @@ struct ShortcutBinding {
 
 struct ShortcutMeta {
   const wchar_t* label;
-  const wchar_t* regModsName;
-  const wchar_t* regVkName;
+  const char* settingKey;
   UINT defaultMods;
   UINT defaultVk;
   bool isGlobal;
 };
 
 constexpr ShortcutMeta kShortcutMeta[kShortcutCount] = {
-    {L"识别剪贴板图片", L"HotkeyMods", L"HotkeyVk", MOD_CONTROL | MOD_WIN, 'V', true},
-    {L"打开文件", L"ScOpenMods", L"ScOpenVk", MOD_CONTROL, 'O', false},
-    {L"粘贴剪贴板截图", L"ScPasteMods", L"ScPasteVk", MOD_CONTROL, 'V', false},
-    {L"开始识别", L"ScRunMods", L"ScRunVk", 0, VK_F5, false},
-    {L"取消识别 / 关闭弹层", L"ScCancelMods", L"ScCancelVk", 0, VK_ESCAPE, false},
-    {L"导出 Excel", L"ScExportMods", L"ScExportVk", MOD_CONTROL, 'S', false},
-    {L"复制单元格 / 整张表格", L"ScCopyMods", L"ScCopyVk", MOD_CONTROL, 'C', false},
-    {L"聚焦云端 Token 输入框", L"ScTokenMods", L"ScTokenVk", MOD_CONTROL, 'T', false},
+    {L"识别剪贴板图片", "global_clipboard", MOD_CONTROL | MOD_WIN, 'V', true},
+    {L"打开文件", "open", MOD_CONTROL, 'O', false},
+    {L"粘贴剪贴板截图", "paste", MOD_CONTROL, 'V', false},
+    {L"开始识别", "run", 0, VK_F5, false},
+    {L"取消识别 / 关闭弹层", "cancel", 0, VK_ESCAPE, false},
+    {L"导出 Excel", "export", MOD_CONTROL, 'S', false},
+    {L"复制单元格 / 整张表格", "copy", MOD_CONTROL, 'C', false},
+    {L"聚焦云端 Token 输入框", "token", MOD_CONTROL, 'T', false},
 };
-
-// Legacy registry value from earlier versions; read once for migration and removed on save.
-constexpr const wchar_t* kLegacyHotkeyEnabledValue = L"HotkeyEnabled";
-constexpr const wchar_t* kLegacyEnhanceValue = L"Enhance";
-constexpr const wchar_t* kAutoCopyTsvValue = L"AutoCopyTsv";
-constexpr const wchar_t* kAutoCopyTsvBackgroundValue = L"AutoCopyTsvBackground";
-constexpr const wchar_t* kAutoRecognizeValue = L"AutoRecognize";
-constexpr const wchar_t* kEnhanceCropMarginsValue = L"EnhanceCropMargins";
-constexpr const wchar_t* kEnhanceInvertDarkModeValue = L"EnhanceInvertDarkMode";
-constexpr const wchar_t* kEnhanceDeskewValue = L"EnhanceDeskew";
-constexpr const wchar_t* kEnhanceRefineLowConfValue = L"EnhanceRefineLowConf";
-constexpr const wchar_t* kEnhanceColorRulesValue = L"EnhanceColorRules";
-constexpr const wchar_t* kEnhanceWatermarkValue = L"EnhanceWatermark";
-constexpr const wchar_t* kEnhanceDenoiseSharpenValue = L"EnhanceDenoiseSharpen";
-constexpr const wchar_t* kPreprocessModeValue = L"PreprocessMode";
-constexpr const wchar_t* kXlsxSmartTypesValue = L"XlsxSmartTypes";
-constexpr const wchar_t* kXlsxVisualStyleValue = L"XlsxVisualStyle";
-constexpr const wchar_t* kCloseActionValue = L"CloseAction";
-constexpr const wchar_t* kThemeModeValue = L"ThemeMode";
-constexpr const wchar_t* kModelCachePolicyValue = L"ModelCachePolicy";
-constexpr const wchar_t* kAutoCheckUpdateValue = L"AutoCheckUpdate";
-constexpr const wchar_t* kTableAlgorithmValue = L"TableAlgorithm";
-constexpr const wchar_t* kVlmDeviceValue = L"VlmDevice";
-constexpr const wchar_t* kOcrDeviceValue = L"OcrDevice";
-constexpr const wchar_t* kPdfTextLayerValue = L"PdfTextLayer";
-constexpr const wchar_t* kPdfMergePagesValue = L"PdfMergePages";
-constexpr const wchar_t* kPdfStripPageNoiseValue = L"PdfStripPageNoise";
-constexpr const wchar_t* kPdfDpiValue = L"PdfDpi";
-constexpr const wchar_t* kSidebarCollapsedValue = L"SidebarCollapsed";
-constexpr const wchar_t* kAdvancedExpandedValue = L"AdvancedExpanded";
 
 enum SettingsTab {
   kSettingsTabRecognition = 0,
@@ -431,58 +403,119 @@ std::string wideToUtf8(const std::wstring& w) {
   return s;
 }
 
-// Secrets are stored per user as DPAPI-protected blobs under one registry key.
-constexpr const wchar_t* kSettingsKey = L"Software\\PPTableOCR";
-constexpr const wchar_t* kTokenValue = L"CloudToken";
-constexpr const wchar_t* kTencentIdValue = L"TencentSecretId";
-constexpr const wchar_t* kTencentKeyValue = L"TencentSecretKey";
+// User settings and DPAPI-encrypted secrets live in a portable JSON file beside the exe.
+constexpr const wchar_t* kSettingsFileName = L"settings.json";
+constexpr const char* kTokenValue = "CloudToken";
+constexpr const char* kTencentIdValue = "TencentSecretId";
+constexpr const char* kTencentKeyValue = "TencentSecretKey";
+constexpr const char* kDpapiPrefix = "dpapi:";
+constexpr unsigned char kDpapiEntropyBytes[] = "Snap2Excel-PP::settings.json::v1";
 
-std::string loadSecret(const wchar_t* valueName) {
-  HKEY key = nullptr;
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS)
-    return {};
-  DWORD type = 0, size = 0;
-  if (RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
-      type != REG_BINARY || size == 0) {
-    RegCloseKey(key);
-    return {};
-  }
-  std::vector<BYTE> blob(size);
-  if (RegQueryValueExW(key, valueName, nullptr, nullptr, blob.data(), &size) != ERROR_SUCCESS) {
-    RegCloseKey(key);
-    return {};
-  }
-  RegCloseKey(key);
-
-  DATA_BLOB in{(DWORD)size, blob.data()};
-  DATA_BLOB out{};
-  if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
-    return {};
-  std::string token((const char*)out.pbData, out.cbData);
-  LocalFree(out.pbData);
-  return token;
+std::mutex& settingsFileMutex() {
+  static std::mutex mu;
+  return mu;
 }
 
-bool saveSecret(const wchar_t* valueName, const std::string& secret) {
-  HKEY key = nullptr;
-  if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
-                      nullptr) != ERROR_SUCCESS)
+std::wstring settingsFilePath() { return tr::exeDir() + L"\\" + kSettingsFileName; }
+
+nlohmann::json readSettingsJsonLocked() {
+  std::string raw;
+  if (!tr::readFileBytes(settingsFilePath(), raw) || raw.empty()) return nlohmann::json::object();
+  if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
+      (unsigned char)raw[2] == 0xBF) {
+    raw.erase(0, 3);
+  }
+  auto j = nlohmann::json::parse(raw, nullptr, /*allow_exceptions=*/false);
+  if (j.is_discarded() || !j.is_object()) return nlohmann::json::object();
+  return j;
+}
+
+bool writeSettingsJsonLocked(const nlohmann::json& j) {
+  const std::string text = j.dump(2) + "\n";
+  const std::wstring target = settingsFilePath();
+  const std::wstring tmp = target + L".tmp";
+  if (!tr::writeFileBytes(tmp, text.data(), text.size())) return false;
+  if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(tmp.c_str());
     return false;
-  bool ok = true;
+  }
+  return true;
+}
+
+std::string loadSecret(const char* valueName) {
+  std::string encoded;
+  {
+    std::lock_guard<std::mutex> lock(settingsFileMutex());
+    const auto j = readSettingsJsonLocked();
+    const auto itSecrets = j.find("secrets");
+    if (itSecrets == j.end() || !itSecrets->is_object()) return {};
+    const auto itVal = itSecrets->find(valueName);
+    if (itVal == itSecrets->end() || !itVal->is_string()) return {};
+    encoded = itVal->get<std::string>();
+  }
+  const size_t prefixLen = std::strlen(kDpapiPrefix);
+  if (encoded.size() <= prefixLen || encoded.compare(0, prefixLen, kDpapiPrefix) != 0) return {};
+  const char* b64 = encoded.c_str() + prefixLen;
+  const DWORD b64Len = (DWORD)(encoded.size() - prefixLen);
+  DWORD binLen = 0;
+  if (!CryptStringToBinaryA(b64, b64Len, CRYPT_STRING_BASE64, nullptr, &binLen, nullptr, nullptr) ||
+      binLen == 0) {
+    return {};
+  }
+  std::vector<BYTE> blob(binLen);
+  if (!CryptStringToBinaryA(b64, b64Len, CRYPT_STRING_BASE64, blob.data(), &binLen, nullptr,
+                            nullptr)) {
+    return {};
+  }
+  DATA_BLOB in{binLen, blob.data()};
+  DATA_BLOB entropy{(DWORD)(sizeof(kDpapiEntropyBytes) - 1),
+                    const_cast<BYTE*>(kDpapiEntropyBytes)};
+  DATA_BLOB out{};
+  if (!CryptUnprotectData(&in, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
+                          &out)) {
+    return {};
+  }
+  std::string secret((const char*)out.pbData, out.cbData);
+  SecureZeroMemory(out.pbData, out.cbData);
+  LocalFree(out.pbData);
+  return secret;
+}
+
+bool saveSecret(const char* valueName, const std::string& secret) {
+  std::lock_guard<std::mutex> lock(settingsFileMutex());
+  nlohmann::json j = readSettingsJsonLocked();
+  j["version"] = 1;
+  if (!j.contains("secrets") || !j["secrets"].is_object()) {
+    j["secrets"] = nlohmann::json::object();
+  }
   if (secret.empty()) {
-    RegDeleteValueW(key, valueName);
+    j["secrets"].erase(valueName);
   } else {
     DATA_BLOB in{(DWORD)secret.size(), (BYTE*)secret.data()};
+    DATA_BLOB entropy{(DWORD)(sizeof(kDpapiEntropyBytes) - 1),
+                      const_cast<BYTE*>(kDpapiEntropyBytes)};
     DATA_BLOB out{};
-    if (CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
-      ok = RegSetValueExW(key, valueName, 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
-      LocalFree(out.pbData);
-    } else {
-      ok = false;
+    if (!CryptProtectData(&in, L"Snap2Excel-PP Secret", &entropy, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+      return false;
     }
+    DWORD b64Len = 0;
+    const DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
+    if (!CryptBinaryToStringA(out.pbData, out.cbData, flags, nullptr, &b64Len) || b64Len == 0) {
+      LocalFree(out.pbData);
+      return false;
+    }
+    std::string b64(b64Len, '\0');
+    if (!CryptBinaryToStringA(out.pbData, out.cbData, flags, b64.data(), &b64Len)) {
+      LocalFree(out.pbData);
+      return false;
+    }
+    LocalFree(out.pbData);
+    b64.resize(b64Len);
+    j["secrets"][valueName] = std::string(kDpapiPrefix) + b64;
   }
-  RegCloseKey(key);
-  return ok;
+  return writeSettingsJsonLocked(j);
 }
 
 std::string loadCloudToken() { return loadSecret(kTokenValue); }
@@ -1014,7 +1047,7 @@ struct AppState {
   NOTIFYICONDATAW trayIcon{};
   bool trayAdded = false;
   bool hotkeyRegistered = false;
-  ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to the registry
+  ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to settings.json
   bool autoCopyTsv = false;               // copy TSV after an in-window recognition
   bool autoCopyTsvBackground = false;     // copy TSV after a hotkey/tray (background) recognition
   bool autoRecognize = false;             // start recognition automatically after loading an image
@@ -8362,7 +8395,7 @@ bool isGlobalHotkeyActive() {
   return !g->shortcuts[kScGlobalClipboard].empty() && g->hotkeyRegistered;
 }
 
-// All shortcuts are stored per user under kSettingsKey (same key as the cloud token).
+// All shortcuts and preferences are stored in portable settings.json beside the exe.
 // Missing values fall back to kShortcutMeta defaults; empty (vk == 0) means disabled.
 void loadHotkeySettings() {
   g->autoCopyTsv = false;
@@ -8379,160 +8412,142 @@ void loadHotkeySettings() {
   for (int i = 0; i < kShortcutCount; ++i) {
     g->shortcuts[i] = {kShortcutMeta[i].defaultMods, kShortcutMeta[i].defaultVk};
   }
-  HKEY key = nullptr;
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return;
-  auto readDword = [&](const wchar_t* name, DWORD& out) -> bool {
-    DWORD type = 0, size = sizeof(DWORD);
-    if (RegQueryValueExW(key, name, nullptr, &type, (LPBYTE)&out, &size) == ERROR_SUCCESS &&
-        type == REG_DWORD)
-      return true;
-    return false;
-  };
-  for (int i = 0; i < kShortcutCount; ++i) {
-    DWORD mods = 0, vk = 0;
-    bool hasMods = readDword(kShortcutMeta[i].regModsName, mods);
-    bool hasVk = readDword(kShortcutMeta[i].regVkName, vk);
-    if (hasMods || hasVk) {
+  nlohmann::json j;
+  {
+    std::lock_guard<std::mutex> lock(settingsFileMutex());
+    j = readSettingsJsonLocked();
+  }
+  if (const auto itSc = j.find("shortcuts"); itSc != j.end() && itSc->is_object()) {
+    for (int i = 0; i < kShortcutCount; ++i) {
+      const auto it = itSc->find(kShortcutMeta[i].settingKey);
+      if (it == itSc->end() || !it->is_object()) continue;
+      const UINT mods = it->contains("mods") && (*it)["mods"].is_number_unsigned()
+                            ? (*it)["mods"].get<UINT>()
+                            : 0u;
+      const UINT vk = it->contains("vk") && (*it)["vk"].is_number_unsigned()
+                          ? (*it)["vk"].get<UINT>()
+                          : 0u;
       if (vk == 0) {
         g->shortcuts[i] = {0, 0};  // explicitly cleared (disabled)
       } else if (isValidShortcutVk(vk)) {
         g->shortcuts[i] = {mods, vk};
       }
-      // Invalid persisted values (e.g. VK_PROCESSKEY from older builds) fall back to default.
     }
   }
-  // Migrate legacy HotkeyEnabled == 0 into an empty global shortcut.
-  DWORD legacyEn = 1;
-  if (readDword(kLegacyHotkeyEnabledValue, legacyEn) && legacyEn == 0) {
-    g->shortcuts[kScGlobalClipboard] = {0, 0};
-  }
-  DWORD v = 0;
-  if (readDword(kAutoCopyTsvValue, v)) g->autoCopyTsv = (v != 0);
-  // Upgrade path: the single legacy switch also governed the background flow, so seed the
-  // new background switch from it once. Users can then turn the two off independently.
+  const auto itCfg = j.find("settings");
+  if (itCfg == j.end() || !itCfg->is_object()) return;
+  auto readBool = [&](const char* name, bool& out) -> bool {
+    const auto it = itCfg->find(name);
+    if (it == itCfg->end()) return false;
+    if (it->is_boolean()) {
+      out = it->get<bool>();
+      return true;
+    }
+    if (it->is_number_integer()) {
+      out = (it->get<int64_t>() != 0);
+      return true;
+    }
+    return false;
+  };
+  auto readInt = [&](const char* name, int& out) -> bool {
+    const auto it = itCfg->find(name);
+    if (it == itCfg->end() || !it->is_number_integer()) return false;
+    out = it->get<int>();
+    return true;
+  };
+  readBool("autoCopyTsv", g->autoCopyTsv);
   g->autoCopyTsvBackground = g->autoCopyTsv;
-  if (readDword(kAutoCopyTsvBackgroundValue, v)) g->autoCopyTsvBackground = (v != 0);
-  if (readDword(kAutoRecognizeValue, v)) g->autoRecognize = (v != 0);
-  bool hasGranularEnhance = false;
-  if (readDword(kEnhanceCropMarginsValue, v)) {
-    g->enhance.cropMargins = (v != 0);
-    hasGranularEnhance = true;
-  }
-  if (readDword(kEnhanceInvertDarkModeValue, v)) {
-    g->enhance.invertDarkMode = (v != 0);
-    hasGranularEnhance = true;
-  }
-  if (readDword(kEnhanceDeskewValue, v)) {
-    g->enhance.deskew = (v != 0);
-    hasGranularEnhance = true;
-  }
-  if (readDword(kEnhanceRefineLowConfValue, v)) {
-    g->enhance.refineLowConf = (v != 0);
-    hasGranularEnhance = true;
-  }
-  if (readDword(kEnhanceColorRulesValue, v)) {
-    g->enhance.colorRules = (v != 0);
-    hasGranularEnhance = true;
-  }
-  if (readDword(kEnhanceWatermarkValue, v)) {
-    g->enhance.removeWatermark = (v != 0);
-    hasGranularEnhance = true;
-  }
-  if (readDword(kEnhanceDenoiseSharpenValue, v)) {
-    g->enhance.denoiseSharpen = (v != 0);
-    hasGranularEnhance = true;
-  }
-  // Migrate legacy single Enhance toggle into all granular options once.
-  if (!hasGranularEnhance && readDword(kLegacyEnhanceValue, v) && v != 0) {
-    g->enhance = tr::EnhanceOptions::allEnabled();
-  }
-  if (readDword(kPreprocessModeValue, v)) {
-    if (v == static_cast<DWORD>(tr::PreprocessMode::Auto) ||
-        v > static_cast<DWORD>(tr::PreprocessMode::LowQuality)) {
+  readBool("autoCopyTsvBackground", g->autoCopyTsvBackground);
+  readBool("autoRecognize", g->autoRecognize);
+  readBool("enhanceCropMargins", g->enhance.cropMargins);
+  readBool("enhanceInvertDarkMode", g->enhance.invertDarkMode);
+  readBool("enhanceDeskew", g->enhance.deskew);
+  readBool("enhanceRefineLowConf", g->enhance.refineLowConf);
+  readBool("enhanceColorRules", g->enhance.colorRules);
+  readBool("enhanceWatermark", g->enhance.removeWatermark);
+  readBool("enhanceDenoiseSharpen", g->enhance.denoiseSharpen);
+  int v = 0;
+  if (readInt("preprocessMode", v)) {
+    if (v <= static_cast<int>(tr::PreprocessMode::Auto) ||
+        v > static_cast<int>(tr::PreprocessMode::LowQuality)) {
       const bool keepOrient = g->enhance.autoOrient;
       g->enhance = tr::EnhanceOptions{};
       g->enhance.autoOrient = keepOrient;
       g->enhance.mode = tr::PreprocessMode::Auto;
-    } else if (v == static_cast<DWORD>(tr::PreprocessMode::Manual)) {
+    } else if (v == static_cast<int>(tr::PreprocessMode::Manual)) {
       g->enhance.mode = tr::PreprocessMode::Manual;
     } else {
-      // Migrate legacy preset mode into explicit manual chip flags so UI stays single-source.
       g->enhance = tr::EnhanceOptions::forPreset(static_cast<tr::PreprocessMode>(v),
                                                  g->enhance.autoOrient);
       g->enhance.mode = tr::PreprocessMode::Manual;
     }
   }
-  if (readDword(kXlsxSmartTypesValue, v)) g->xlsxSmartTypes = (v != 0);
-  if (readDword(kXlsxVisualStyleValue, v)) g->xlsxVisualStyle = (v != 0);
-  if (readDword(kCloseActionValue, v) && v <= kCloseExitDirect) g->closeAction = (int)v;
-  if (readDword(kThemeModeValue, v) && v <= kThemeDark) {
-    g->themeMode = (int)v;
+  readBool("xlsxSmartTypes", g->xlsxSmartTypes);
+  readBool("xlsxVisualStyle", g->xlsxVisualStyle);
+  if (readInt("closeAction", v) && v >= 0 && v <= kCloseExitDirect) g->closeAction = v;
+  if (readInt("themeMode", v) && v >= 0 && v <= kThemeDark) {
+    g->themeMode = v;
     g->manualThemeOverride = (g->themeMode != kThemeFollowSystem);
   }
-  if (readDword(kModelCachePolicyValue, v) && v <= kModelCacheKeepResident) {
-    g->modelCachePolicy = (int)v;
+  if (readInt("modelCachePolicy", v) && v >= 0 && v <= kModelCacheKeepResident) {
+    g->modelCachePolicy = v;
   }
-  if (readDword(kAutoCheckUpdateValue, v)) g->autoCheckUpdate = (v != 0);
-  if (readDword(kTableAlgorithmValue, v) && v <= 3) {
+  readBool("autoCheckUpdate", g->autoCheckUpdate);
+  if (readInt("tableAlgorithm", v) && v >= 0 && v <= 3) {
     g->tableAlgorithm = static_cast<tr::TableAlgorithm>(v);
   }
-  if (readDword(kVlmDeviceValue, v) && v <= 2) {
+  if (readInt("vlmDevice", v) && v >= 0 && v <= 2) {
     g->vlmDevice = static_cast<tr::VlmDevice>(v);
   }
-  if (readDword(kOcrDeviceValue, v) && v <= 2) {
+  if (readInt("ocrDevice", v) && v >= 0 && v <= 2) {
     g->ocrDevice = static_cast<tr::OcrDevice>(v);
   }
-  if (readDword(kPdfTextLayerValue, v)) g->pdfOpts.textLayer = (v != 0);
-  if (readDword(kPdfMergePagesValue, v)) g->pdfOpts.mergePages = (v != 0);
-  if (readDword(kPdfStripPageNoiseValue, v)) g->pdfOpts.stripPageNoise = (v != 0);
-  if (readDword(kPdfDpiValue, v) && v >= 72 && v <= 400) g->pdfOpts.dpi = (int)v;
-  if (readDword(kSidebarCollapsedValue, v)) g->sidebarCollapsed = (v != 0);
-  if (readDword(kAdvancedExpandedValue, v)) g->advancedExpanded = (v != 0);
-  RegCloseKey(key);
+  readBool("pdfTextLayer", g->pdfOpts.textLayer);
+  readBool("pdfMergePages", g->pdfOpts.mergePages);
+  readBool("pdfStripPageNoise", g->pdfOpts.stripPageNoise);
+  if (readInt("pdfDpi", v) && v >= 72 && v <= 400) g->pdfOpts.dpi = v;
+  readBool("sidebarCollapsed", g->sidebarCollapsed);
+  readBool("advancedExpanded", g->advancedExpanded);
 }
 
 void saveHotkeySettings() {
-  HKEY key = nullptr;
-  if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key,
-                      nullptr) != ERROR_SUCCESS)
-    return;
-  auto writeDword = [&](const wchar_t* name, DWORD val) {
-    RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-  };
+  std::lock_guard<std::mutex> lock(settingsFileMutex());
+  nlohmann::json j = readSettingsJsonLocked();
+  j["version"] = 1;
+  nlohmann::json sc = nlohmann::json::object();
   for (int i = 0; i < kShortcutCount; ++i) {
-    writeDword(kShortcutMeta[i].regModsName, g->shortcuts[i].mods);
-    writeDword(kShortcutMeta[i].regVkName, g->shortcuts[i].vk);
+    sc[kShortcutMeta[i].settingKey] = {{"mods", g->shortcuts[i].mods}, {"vk", g->shortcuts[i].vk}};
   }
-  writeDword(kAutoCopyTsvValue, g->autoCopyTsv ? 1 : 0);
-  writeDword(kAutoCopyTsvBackgroundValue, g->autoCopyTsvBackground ? 1 : 0);
-  writeDword(kAutoRecognizeValue, g->autoRecognize ? 1 : 0);
-  writeDword(kEnhanceCropMarginsValue, g->enhance.cropMargins ? 1 : 0);
-  writeDword(kEnhanceInvertDarkModeValue, g->enhance.invertDarkMode ? 1 : 0);
-  writeDword(kEnhanceDeskewValue, g->enhance.deskew ? 1 : 0);
-  writeDword(kEnhanceRefineLowConfValue, g->enhance.refineLowConf ? 1 : 0);
-  writeDword(kEnhanceColorRulesValue, g->enhance.colorRules ? 1 : 0);
-  writeDword(kEnhanceWatermarkValue, g->enhance.removeWatermark ? 1 : 0);
-  writeDword(kEnhanceDenoiseSharpenValue, g->enhance.denoiseSharpen ? 1 : 0);
-  writeDword(kPreprocessModeValue, static_cast<DWORD>(g->enhance.mode));
-  writeDword(kXlsxSmartTypesValue, g->xlsxSmartTypes ? 1 : 0);
-  writeDword(kXlsxVisualStyleValue, g->xlsxVisualStyle ? 1 : 0);
-  writeDword(kCloseActionValue, (DWORD)g->closeAction);
-  writeDword(kThemeModeValue, (DWORD)g->themeMode);
-  writeDword(kModelCachePolicyValue, (DWORD)g->modelCachePolicy);
-  writeDword(kAutoCheckUpdateValue, g->autoCheckUpdate ? 1 : 0);
-  writeDword(kTableAlgorithmValue, static_cast<DWORD>(g->tableAlgorithm));
-  writeDword(kVlmDeviceValue, static_cast<DWORD>(g->vlmDevice));
-  writeDword(kOcrDeviceValue, static_cast<DWORD>(g->ocrDevice));
-  writeDword(kPdfTextLayerValue, g->pdfOpts.textLayer ? 1 : 0);
-  writeDword(kPdfMergePagesValue, g->pdfOpts.mergePages ? 1 : 0);
-  writeDword(kPdfStripPageNoiseValue, g->pdfOpts.stripPageNoise ? 1 : 0);
-  writeDword(kPdfDpiValue, (DWORD)std::clamp(g->pdfOpts.dpi, 72, 400));
-  writeDword(kSidebarCollapsedValue, g->sidebarCollapsed ? 1 : 0);
-  writeDword(kAdvancedExpandedValue, g->advancedExpanded ? 1 : 0);
-  // Remove legacy toggle values so the granular settings are the sole source of truth.
-  RegDeleteValueW(key, kLegacyHotkeyEnabledValue);
-  RegDeleteValueW(key, kLegacyEnhanceValue);
-  RegCloseKey(key);
+  j["shortcuts"] = std::move(sc);
+  j["settings"] = {
+      {"autoCopyTsv", g->autoCopyTsv},
+      {"autoCopyTsvBackground", g->autoCopyTsvBackground},
+      {"autoRecognize", g->autoRecognize},
+      {"enhanceCropMargins", g->enhance.cropMargins},
+      {"enhanceInvertDarkMode", g->enhance.invertDarkMode},
+      {"enhanceDeskew", g->enhance.deskew},
+      {"enhanceRefineLowConf", g->enhance.refineLowConf},
+      {"enhanceColorRules", g->enhance.colorRules},
+      {"enhanceWatermark", g->enhance.removeWatermark},
+      {"enhanceDenoiseSharpen", g->enhance.denoiseSharpen},
+      {"preprocessMode", static_cast<int>(g->enhance.mode)},
+      {"xlsxSmartTypes", g->xlsxSmartTypes},
+      {"xlsxVisualStyle", g->xlsxVisualStyle},
+      {"closeAction", g->closeAction},
+      {"themeMode", g->themeMode},
+      {"modelCachePolicy", g->modelCachePolicy},
+      {"autoCheckUpdate", g->autoCheckUpdate},
+      {"tableAlgorithm", static_cast<int>(g->tableAlgorithm)},
+      {"vlmDevice", static_cast<int>(g->vlmDevice)},
+      {"ocrDevice", static_cast<int>(g->ocrDevice)},
+      {"pdfTextLayer", g->pdfOpts.textLayer},
+      {"pdfMergePages", g->pdfOpts.mergePages},
+      {"pdfStripPageNoise", g->pdfOpts.stripPageNoise},
+      {"pdfDpi", std::clamp(g->pdfOpts.dpi, 72, 400)},
+      {"sidebarCollapsed", g->sidebarCollapsed},
+      {"advancedExpanded", g->advancedExpanded},
+  };
+  writeSettingsJsonLocked(j);
 }
 
 void applyModelCachePolicyAfterRun() {

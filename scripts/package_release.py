@@ -189,7 +189,6 @@ def build_main(stage: Path) -> None:
 
     copy_into(stage, ROOT / "README.md", "README.md")
     copy_into(stage, ROOT / "LICENSE", "LICENSE")
-    copy_into(stage, ROOT / "uninstall.bat", "uninstall.bat")
     for src in sorted((ROOT / "guides").glob("*.md")):
         copy_into(stage, src, f"guides/{src.name}")
     copy_into(stage, ROOT / "docs" / "DEPLOY.md", "docs/DEPLOY.md")

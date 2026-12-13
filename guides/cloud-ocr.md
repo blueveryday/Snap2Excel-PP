@@ -7,7 +7,7 @@ Snap2Excel-PP 默认完全离线运行。如遇本地硬件不支持 AVX、或�
 可在 GUI 的 **文本来源** 中选择 `云端 PP-OCRv6` 或 `云端 PP-OCRv5`，或在 CLI 中传入 `--cloud` 参数。该模式仅将**文本检测 + 文本识别**替换为 PaddleOCR AI Studio 异步任务 API，表格结构、表格分类与单元格检测仍在本地执行。
 
 1. 前往 [AI Studio 访问令牌](https://aistudio.baidu.com/account/accessToken) 获取 Token。
-2. **GUI 配置**：切换至云端模式后，识别配置区会显示「云端 Token」输入框。粘贴后点击 **保存 Token** 或按 `Enter`（支持右侧眼睛图标切换掩码，按 `Ctrl+T` 可快速聚焦）。Token 通过 Windows DPAPI 加密保存于 `HKCU\Software\PPTableOCR`，仅当前用户可解密；若未保存则自动回退读取环境变量 `PADDLEOCR_TOKEN`。
+2. **GUI 配置**：切换至云端模式后，识别配置区会显示「云端 Token」输入框。粘贴后点击 **保存 Token** 或按 `Enter`（支持右侧眼睛图标切换掩码，按 `Ctrl+T` 可快速聚焦）。Token 通过 Windows DPAPI（含应用专属熵）加密保存于程序目录 `settings.json`，仅当前 Windows 用户可解密；若未保存则自动回退读取环境变量 `PADDLEOCR_TOKEN`。
 3. **CLI / 脚本化调用**：
 
 ```bat
@@ -31,7 +31,7 @@ Snap2Excel-PP.exe --models models --image table.png --cloud PP-OCRv6 --run 1 --e
 **V2/V3 支持一张图片内多张表**：每张表写入独立工作表（`Sheet1`、`Sheet2`…），GUI 结果区右上角可用 `<` / `>` 切换预览；导出 XLSX 写出全部工作表，复制 TSV 与写入 WPS 针对当前选中的表。
 
 1. **获取密钥**：在腾讯云控制台「访问管理 → API 密钥管理」创建 `SecretId` / `SecretKey`，并确认已开通文字识别服务。
-2. **GUI 配置**：在 **文本来源** 中选择「腾讯云表格识别 V3/V2/V1」，填写 `SecretId` / `SecretKey` 后点击 **保存腾讯云密钥**（或按 `Enter`）。密钥通过 Windows DPAPI 加密保存在 `HKCU\Software\PPTableOCR`，仅当前用户可解密；未保存时回退读取环境变量。
+2. **GUI 配置**：在 **文本来源** 中选择「腾讯云表格识别 V3/V2/V1」，填写 `SecretId` / `SecretKey` 后点击 **保存腾讯云密钥**（或按 `Enter`）。密钥通过 Windows DPAPI（含应用专属熵）加密保存在程序目录 `settings.json`，仅当前 Windows 用户可解密；未保存时回退读取环境变量。
 3. **CLI / 脚本化调用**：
 
 ```bat

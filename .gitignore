@@ -37,3 +37,8 @@ docs/release-meta.json
 
 # Wrangler local cache
 .wrangler/
+
+# Portable runtime settings and logs
+settings.json
+settings.json.tmp
+logs/

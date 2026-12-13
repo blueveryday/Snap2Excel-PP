@@ -32,7 +32,7 @@
 >
 > **首次使用说明**：程序自带全部运行时 DLL，首次点击「开始识别」时会按需自动下载当前所选模型（支持断点续传与 SHA-256 校验），下载完成后即可完全离线使用。
 >
-> **系统要求**：Windows 10 1803+ / Windows 11 x64，本地识别需 CPU 支持 **AVX** 指令集；VLM 模式（Standard / Advanced）支持 CPU 与 GPU（CUDA / Vulkan）。企业环境白名单、MotW 解除锁定与全部 DLL 细节见 [排障与系统要求](guides/troubleshooting.md)。需要卸载时双击程序目录内的 `uninstall.bat` 即可。
+> **系统要求**：Windows 10 1803+ / Windows 11 x64，本地识别需 CPU 支持 **AVX** 指令集；VLM 模式（Standard / Advanced）支持 CPU 与 GPU（CUDA / Vulkan）。企业环境白名单、MotW 解除锁定与全部 DLL 细节见 [排障与系统要求](guides/troubleshooting.md)。本软件为纯绿色便携版，配置与 DPAPI 加密凭据保存在程序目录 `settings.json`，日志保存在 `logs\`，无需安装或卸载脚本，删除程序目录即可彻底卸载。
 
 ## PDF 文档工作流
 

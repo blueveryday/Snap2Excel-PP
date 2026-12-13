@@ -168,7 +168,6 @@ Snap2Excel-PP/
 ├── CMakeLists.txt           # CMake 构建配置
 ├── build.bat / build_gui.bat / build_cmake.bat / build_opencv5.bat
 ├── run_golden.bat           # 单图 Golden 对比脚本
-├── uninstall.bat            # 发布包附带卸载脚本
 ├── wrangler.toml            # Cloudflare Pages 配置
 ├── AGENTS.md                # 自动化测试与基线约束
 ├── verify/
