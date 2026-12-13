@@ -614,6 +614,11 @@ class OcrPipeline {
       b.rect = {(double)x1, (double)y1, (double)x2, (double)y2};
       b.text = results[i].text;
       b.score = results[i].score;
+      if (!cropRotated[(size_t)i] &&
+          (b.text == "1" || b.text == "l" || b.text == "|")) {
+        const cv::Rect bb = cv::Rect(x1, y1, x2 - x1, y2 - y1) & cv::Rect(0, 0, bgr.cols, bgr.rows);
+        if (bb.width > 0 && bb.height > 0 && isLoneSlashGlyph(bgr(bb))) b.text = "/";
+      }
       out.push_back(std::move(b));
     }
     return out;
@@ -652,11 +657,128 @@ class OcrPipeline {
     std::vector<RecModel::Result> res = rec_->recognizeMany(crops, cancel);
     if (!reuseModels_) rec_.reset();
     out.reserve(res.size());
-    for (auto& r : res) out.emplace_back(std::move(r.text), r.score);
+    for (size_t i = 0; i < res.size(); ++i) {
+      std::string txt = std::move(res[i].text);
+      if ((txt == "1" || txt == "l" || txt == "|") && i < crops.size() &&
+          isLoneSlashGlyph(crops[i])) {
+        txt = "/";
+      }
+      out.emplace_back(std::move(txt), res[i].score);
+    }
     return out;
   }
 
  private:
+  // Geometric disambiguation for a lone thin '/' misread as '1'/'I'/'l'/'|':
+  // requires a single tall straight diagonal stroke (bottom-left to top-right,
+  // dx/dy in [-0.90, -0.28], tight linear fit, monotonic across top/mid/bot thirds).
+  static bool isLoneSlashGlyph(const cv::Mat& uprightBgr) {
+    if (uprightBgr.empty() || uprightBgr.rows < 8 || uprightBgr.cols < 4) return false;
+    cv::Mat gray;
+    if (uprightBgr.channels() == 3)
+      cv::cvtColor(uprightBgr, gray, cv::COLOR_BGR2GRAY);
+    else
+      gray = uprightBgr;
+    const int h = gray.rows, w = gray.cols;
+    std::vector<uchar> samples;
+    samples.reserve((size_t)(h * w));
+    for (int y = 0; y < h; ++y) {
+      const uchar* p = gray.ptr<uchar>(y);
+      samples.insert(samples.end(), p, p + w);
+    }
+    if (samples.size() < 16) return false;
+    const size_t i90 = (samples.size() * 90) / 100;
+    std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i90, samples.end());
+    const int bg = (int)samples[i90];
+    if (bg < 160) return false;
+
+    cv::Mat bin = cv::Mat::zeros(h, w, CV_8U);
+    for (int y = 0; y < h; ++y) {
+      const uchar* gp = gray.ptr<uchar>(y);
+      uchar* bp = bin.ptr<uchar>(y);
+      for (int x = 0; x < w; ++x) {
+        if (bg - (int)gp[x] >= 28) bp[x] = 255;
+      }
+    }
+    cv::Mat labels, stats, centroids;
+    const int n = cv::connectedComponentsWithStats(bin, labels, stats, centroids, 8, CV_32S);
+    int bestIdx = -1, bestArea = 0, totalInk = 0;
+    for (int i = 1; i < n; ++i) {
+      const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+      const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+      const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+      if (bw >= (int)(w * 0.75) || bh >= (int)(h * 0.85)) continue;  // skip cell border lines
+      totalInk += area;
+      if (area > bestArea) {
+        bestArea = area;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0 || bestArea < 8 || bestArea < (int)(totalInk * 0.85)) return false;
+
+    const int bx = stats.at<int>(bestIdx, cv::CC_STAT_LEFT);
+    const int by = stats.at<int>(bestIdx, cv::CC_STAT_TOP);
+    const int bw = stats.at<int>(bestIdx, cv::CC_STAT_WIDTH);
+    const int bh = stats.at<int>(bestIdx, cv::CC_STAT_HEIGHT);
+    if (bh < 8 || bw < 4 || (double)bh < (double)bw * 1.35) return false;
+
+    double sumX = 0.0, sumY = 0.0;
+    int cnt = 0;
+    for (int y = by; y < by + bh; ++y) {
+      const int* lp = labels.ptr<int>(y);
+      for (int x = bx; x < bx + bw; ++x) {
+        if (lp[x] == bestIdx) {
+          sumX += (double)x;
+          sumY += (double)y;
+          ++cnt;
+        }
+      }
+    }
+    if (cnt < 8) return false;
+    const double xm = sumX / (double)cnt;
+    const double ym = sumY / (double)cnt;
+    double varY = 0.0, covXY = 0.0;
+    const double t1 = (double)by + (double)bh / 3.0;
+    const double t2 = (double)by + (double)bh * 2.0 / 3.0;
+    double sxTop = 0.0, sxMid = 0.0, sxBot = 0.0;
+    int cTop = 0, cMid = 0, cBot = 0;
+    for (int y = by; y < by + bh; ++y) {
+      const int* lp = labels.ptr<int>(y);
+      const double dy = (double)y - ym;
+      for (int x = bx; x < bx + bw; ++x) {
+        if (lp[x] == bestIdx) {
+          const double dx = (double)x - xm;
+          varY += dy * dy;
+          covXY += dx * dy;
+          if ((double)y < t1) { sxTop += (double)x; ++cTop; }
+          else if ((double)y <= t2) { sxMid += (double)x; ++cMid; }
+          else { sxBot += (double)x; ++cBot; }
+        }
+      }
+    }
+    if (varY < 1e-6 || cTop == 0 || cMid == 0 || cBot == 0) return false;
+    const double slope = covXY / varY;  // dx/dy: '/' leans top-right to bottom-left => negative
+    if (slope > -0.28 || slope < -0.90) return false;
+
+    double sse = 0.0;
+    for (int y = by; y < by + bh; ++y) {
+      const int* lp = labels.ptr<int>(y);
+      const double predX = xm + slope * ((double)y - ym);
+      for (int x = bx; x < bx + bw; ++x) {
+        if (lp[x] == bestIdx) {
+          const double err = (double)x - predX;
+          sse += err * err;
+        }
+      }
+    }
+    const double rmse = std::sqrt(sse / (double)cnt);
+    if (rmse > std::max(0.85, (double)bw * 0.14)) return false;
+
+    const double xTop = sxTop / (double)cTop;
+    const double xMid = sxMid / (double)cMid;
+    const double xBot = sxBot / (double)cBot;
+    return (xTop - xMid >= (double)bh * 0.08) && (xMid - xBot >= (double)bh * 0.08);
+  }
   // DB detection resizes the long side to limitSideLen, so an extreme-aspect image
   // (e.g. an 11k-px scrolling screenshot) collapses to ~200 px wide and every glyph
   // disappears before detection. For such images detection runs on full-width bands;

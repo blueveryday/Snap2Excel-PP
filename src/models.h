@@ -440,6 +440,17 @@ inline cv::Mat cropByQuad(const cv::Mat& img, const std::vector<cv::Point>& pts,
   if (points[3].y > points[2].y) { ib = 2; ic = 3; } else { ib = 3; ic = 2; }
   std::vector<cv::Point2f> box = {points[ia], points[ib], points[ic], points[id]};
 
+  const double topTiltDeg =
+      std::fabs(std::atan2((double)(box[1].y - box[0].y), (double)(box[1].x - box[0].x)) *
+                (180.0 / CV_PI));
+  if (topTiltDeg >= 8.0 && medianBoxHeight > 0.0) {
+    const cv::Rect bb = cv::boundingRect(pts) & cv::Rect(0, 0, img.cols, img.rows);
+    if (bb.width > 0 && bb.height > 0 && (double)bb.width <= medianBoxHeight * 1.6 &&
+        (double)bb.height <= medianBoxHeight * 1.6) {
+      return img(bb).clone();
+    }
+  }
+
   int cropW = std::max(1, (int)std::max(cv::norm(box[0] - box[1]), cv::norm(box[2] - box[3])));
   int cropH = std::max(1, (int)std::max(cv::norm(box[0] - box[3]), cv::norm(box[1] - box[2])));
   std::vector<cv::Point2f> std4 = {{0, 0}, {(float)cropW, 0}, {(float)cropW, (float)cropH},
