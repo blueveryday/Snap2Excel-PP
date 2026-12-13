@@ -1021,7 +1021,7 @@ struct AppState {
   bool sidebarCollapsed = false;          // hide left config sidebar for full 2-pane view
   bool advancedExpanded = false;          // expand expert model/device/enhance controls in sidebar
   tr::EnhanceOptions enhance;             // granular capture enhancements
-  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::MinerU;  // 0=self, 1=basic, 2=standard, 3=advanced
+  tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;  // 0=self, 1=basic, 2=standard, 3=advanced
   tr::VlmDevice vlmDevice = tr::VlmDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
   tr::OcrDevice ocrDevice = tr::OcrDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
   bool xlsxSmartTypes = false;            // write numbers/percentages/amounts as native numbers
@@ -1293,11 +1293,12 @@ const std::vector<ModelChoice> g_ocrDeviceChoices = {
     {L"仅 CPU", L"cpu", false},
 };
 const std::vector<ModelChoice> g_quickModeChoices = {
-    {L"离线标准（推荐）", L"mineru", true},
-    {L"离线精准（电子 PDF）", L"self", false},
-    {L"AI 视觉大模型（混合）", L"mineru-standard", false},
-    {L"AI 视觉大模型（全量）", L"mineru-advanced", false},
-    {L"云端识别（百度 / 腾讯）", L"cloud", false},
+    {L"自研引擎（默认推荐）", L"self", true},
+    {L"MinerU 基础版", L"mineru", false},
+    {L"MinerU2.5 标准版", L"mineru-standard", false},
+    {L"MinerU2.5 增强版", L"mineru-advanced", false},
+    {L"百度云端（PP-OCR）", L"cloud-baidu", false},
+    {L"腾讯云端（表格识别）", L"cloud-tencent", false},
 };
 const std::vector<ModelChoice> g_preprocessModeChoices = {
     {L"预设模板…", L"custom", true},
@@ -2355,7 +2356,7 @@ int matchEnhanceTemplateIndex(const tr::EnhanceOptions& e) {
 std::wstring selectedAlgorithm() {
   Ctrl* c = findCtrl(kCtrlComboAlgorithm);
   if (!c || !c->items || c->sel < 0 || c->sel >= c->itemCount) {
-    return g ? algorithmToDir(g->tableAlgorithm) : L"mineru";
+    return g ? algorithmToDir(g->tableAlgorithm) : L"self";
   }
   return c->items[c->sel].dir;
 }
@@ -2386,11 +2387,12 @@ tr::OcrDevice currentOcrDevice() {
 
 const wchar_t* quickModeHintText(int sel) {
   switch (sel) {
-    case 0: return L"常规截图与表格，速度快、纯离线";
-    case 1: return L"电子版 PDF 秒级直提，逐格精准对齐";
-    case 2: return L"电子 PDF 直提 + 复杂图 AI 识别";
-    case 3: return L"复杂版式 / 无线表 / 扫描件强力识别";
-    case 4: return L"使用云端 API 识别，请在下方配置密钥";
+    case 0: return L"图片与 PDF 全能，电子 PDF 直提、逐格精准还原";
+    case 1: return L"MinerU v4.4.1，常规图片与扫描 PDF，速度较快";
+    case 2: return L"电子 PDF 直提 + 图片/扫描件用本地视觉模型识别";
+    case 3: return L"图片与 PDF 全部用本地视觉模型识别，适合复杂版式";
+    case 4: return L"上传至百度 AI Studio 识别，需填写云端 Token";
+    case 5: return L"上传至腾讯云表格识别 V3，需填写 SecretId / Key";
     default: return L"";
   }
 }
@@ -2398,7 +2400,11 @@ const wchar_t* quickModeHintText(int sel) {
 void syncQuickModeFromUnderlying() {
   Ctrl* qm = findCtrl(kCtrlComboQuickMode);
   if (!qm) return;
-  if (sourceIsTencent() || sourceIsPaddleCloud()) {
+  if (sourceIsTencent()) {
+    qm->sel = 5;
+    return;
+  }
+  if (sourceIsPaddleCloud()) {
     qm->sel = 4;
     return;
   }
@@ -10014,24 +10020,47 @@ void onSelectComboItem(int comboIdx, int item) {
   c.sel = item;
   if (c.id == kCtrlComboQuickMode) {
     const std::wstring dir = c.items[item].dir;
-    if (dir == L"cloud") {
+    if (dir == L"cloud-baidu" || dir == L"cloud-tencent") {
+      const bool wantTencent = (dir == L"cloud-tencent");
       if (Ctrl* src = findCtrl(kCtrlComboSource); src && src->itemCount > 1) {
-        if (src->items[src->sel].dir == L"local") {
-          int pick = 1;
+        const std::wstring curSrc = src->items[src->sel].dir;
+        const bool alreadyMatch = wantTencent ? (curSrc.rfind(L"tencent-", 0) == 0)
+                                              : (curSrc != L"local" && curSrc.rfind(L"tencent-", 0) != 0);
+        if (!alreadyMatch) {
+          int pick = -1;
           for (int i = 0; i < src->itemCount; ++i) {
-            if (src->items[i].dir == L"tencent-v3") {
-              pick = i;
-              break;
+            const std::wstring d = src->items[i].dir;
+            if (wantTencent && d == L"tencent-v3") { pick = i; break; }
+            if (!wantTencent && d == L"PP-OCRv6") { pick = i; break; }
+          }
+          if (pick < 0) {
+            for (int i = 0; i < src->itemCount; ++i) {
+              const std::wstring d = src->items[i].dir;
+              if (wantTencent ? (d.rfind(L"tencent-", 0) == 0)
+                              : (d != L"local" && d.rfind(L"tencent-", 0) != 0)) {
+                pick = i;
+                break;
+              }
             }
           }
-          src->sel = pick;
+          if (pick >= 0) src->sel = pick;
+        }
+      }
+      if (!wantTencent && algorithmUsesVlm()) {
+        g->tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;
+        if (Ctrl* alg = findCtrl(kCtrlComboAlgorithm)) {
+          for (int i = 0; i < alg->itemCount; ++i) {
+            if (alg->items[i].dir == L"self") { alg->sel = i; break; }
+          }
         }
       }
       g->advancedExpanded = true;
       saveHotkeySettings();
       syncControlStates();
       layoutUI();
-      setInfoBar(InfoSeverity::Info, L"已切换至云端识别，请在左侧「高级参数」中选择服务商并填写密钥。");
+      setInfoBar(InfoSeverity::Info,
+                 wantTencent ? L"已切换至腾讯云表格识别，请在下方填写 SecretId / SecretKey。"
+                             : L"已切换至百度云端 PP-OCR，请在下方填写云端 Token。");
       InvalidateRect(g->hwnd, nullptr, FALSE);
       return;
     }
