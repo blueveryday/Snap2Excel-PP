@@ -2562,9 +2562,9 @@ void syncControlStates() {
   setState(kCtrlTencentIdEdit, !g->busy, tencent);
   setState(kCtrlTencentKeyEdit, !g->busy, tencent);
   setState(kCtrlTencentSave, !g->busy, tencent);
-  const bool multiTables = g->tables.size() > 1;
-  setState(kCtrlTablePrev, !g->busy && multiTables, multiTables);
-  setState(kCtrlTableNext, !g->busy && multiTables, multiTables);
+  const bool multiTables = !g->busy && g->tables.size() > 1;
+  setState(kCtrlTablePrev, multiTables, multiTables);
+  setState(kCtrlTableNext, multiTables, multiTables);
   const bool autoEnhanceOn = (g->enhance.mode == tr::PreprocessMode::Auto);
   if (Ctrl* au = findCtrl(kCtrlEnhanceAuto)) {
     au->enabled = !g->busy && !tencent;
@@ -2652,10 +2652,10 @@ void syncControlStates() {
   if (Ctrl* sn = findCtrl(kCtrlPdfChipStripNoise)) {
     sn->checked = g->pdfOpts.stripPageNoise && g->pdfOpts.mergePages;
   }
-  setState(kCtrlTableZoomOut, !g->busy && hasGrid, hasGrid);
-  setState(kCtrlTableZoomFit, !g->busy && hasGrid, hasGrid);
-  setState(kCtrlTableZoom100, !g->busy && hasGrid, hasGrid);
-  setState(kCtrlTableZoomIn, !g->busy && hasGrid, hasGrid);
+  setState(kCtrlTableZoomOut, !g->busy && hasGrid, !g->busy && hasGrid);
+  setState(kCtrlTableZoomFit, !g->busy && hasGrid, !g->busy && hasGrid);
+  setState(kCtrlTableZoom100, !g->busy && hasGrid, !g->busy && hasGrid);
+  setState(kCtrlTableZoomIn, !g->busy && hasGrid, !g->busy && hasGrid);
   setState(kCtrlInfoClose, true, g->infoBar.visible());
   setState(kCtrlInfoCopy, true,
            g->infoBar.visible() && g->infoBar.severity == InfoSeverity::Error);
@@ -4413,6 +4413,28 @@ void reloadPreviewAfterDeviceReset() {
   release(decoder);
 }
 
+void clearTableResult() {
+  g->tables.clear();
+  g->activeTable = 0;
+  g->grid.clear();
+  g->spans.clear();
+  g->sheetLayout = tr::SheetLayout{};
+  g->rawColPx.clear();
+  g->rawRowPx.clear();
+  g->colWidths.clear();
+  g->rowHeights.clear();
+  g->tableZoom = 1.0f;
+  g->tableFitMode = false;
+  g->scrollX = g->scrollY = 0.0f;
+  g->maxScrollX = g->maxScrollY = 0.0f;
+  g->vThumbRect = D2D1::RectF(0, 0, 0, 0);
+  g->hThumbRect = D2D1::RectF(0, 0, 0, 0);
+  g->vThumbHot = g->vThumbDown = false;
+  g->hThumbHot = g->hThumbDown = false;
+  g->hoverRow = g->hoverCol = -1;
+  g->selRow = g->selCol = -1;
+}
+
 void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
   std::wstring err;
   if (!loadPreviewBitmap(path, &err)) {
@@ -4432,20 +4454,7 @@ void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
   g->previewFitMode = true;
   g->previewZoom = 1.0f;
   g->previewPanX = g->previewPanY = 0.0f;
-  g->tables.clear();
-  g->activeTable = 0;
-  g->grid.clear();
-  g->spans.clear();
-  g->sheetLayout = tr::SheetLayout{};
-  g->rawColPx.clear();
-  g->rawRowPx.clear();
-  g->colWidths.clear();
-  g->rowHeights.clear();
-  g->tableZoom = 1.0f;
-  g->tableFitMode = false;
-  g->scrollX = g->scrollY = 0.0f;
-  g->hoverRow = g->hoverCol = -1;
-  g->selRow = g->selCol = -1;
+  clearTableResult();
   g->progressPhase = ProgressPhase::None;
   g->progressPct = 0;
   g->animProgressPct = 0.0f;
@@ -4486,20 +4495,7 @@ void clearImage() {
   g->previewFitMode = true;
   g->previewZoom = 1.0f;
   g->previewPanX = g->previewPanY = 0.0f;
-  g->tables.clear();
-  g->activeTable = 0;
-  g->grid.clear();
-  g->spans.clear();
-  g->sheetLayout = tr::SheetLayout{};
-  g->rawColPx.clear();
-  g->rawRowPx.clear();
-  g->colWidths.clear();
-  g->rowHeights.clear();
-  g->tableZoom = 1.0f;
-  g->tableFitMode = false;
-  g->scrollX = g->scrollY = 0.0f;
-  g->hoverRow = g->hoverCol = -1;
-  g->selRow = g->selCol = -1;
+  clearTableResult();
   g->progressPhase = ProgressPhase::None;
   g->progressPct = 0;
   g->animProgressPct = 0.0f;
@@ -4896,6 +4892,7 @@ void startRecognition() {
 
   g->busy = true;
   g->cancel = false;
+  clearTableResult();
   if (g->focusEdit >= 0) {
     g->controls[g->focusEdit].focused = false;
     g->focusEdit = -1;
@@ -4910,7 +4907,7 @@ void startRecognition() {
   g->progressStage = expectDownload ? L"正在检查缺失模型…" : L"正在准备识别…";
   g->openCombo = -1;
   clearInfoBar();
-  syncControlStates();
+  layoutUI();
   ensureAnimTimer();
   InvalidateRect(g->hwnd, nullptr, FALSE);
   // Remind the user immediately that recognition has started (also when the window is hidden
@@ -5491,13 +5488,8 @@ void paintSplitter() {
   fillRound(D2D1::RectF(cx - 2.0f, cy - pillH * 0.5f, cx + 2.0f, cy + pillH * 0.5f), 2.0f, col);
 }
 
-void paintRecognitionProgress(const D2D1_RECT_F& body, bool overlay) {
+void paintRecognitionProgress(const D2D1_RECT_F& body) {
   g->dc->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-
-  if (overlay) {
-    setBrush(g->dark ? rgba(24, 24, 24, 0.78f) : rgba(255, 255, 255, 0.80f));
-    g->dc->FillRectangle(body, g->brush);
-  }
 
   const float bodyW = body.right - body.left;
   const float bodyH = body.bottom - body.top;
@@ -5518,7 +5510,7 @@ void paintRecognitionProgress(const D2D1_RECT_F& body, bool overlay) {
   const float cy = (body.top + body.bottom) * 0.5f;
   D2D1_RECT_F box =
       D2D1::RectF(cx - cardW * 0.5f, cy - cardH * 0.5f, cx + cardW * 0.5f, cy + cardH * 0.5f);
-  fillRound(box, kRadiusCard, overlay ? g->theme.flyoutFill : g->theme.cardFillSecondary);
+  fillRound(box, kRadiusCard, g->theme.cardFillSecondary);
   strokeRound(box, kRadiusCard, 1.0f, g->theme.cardStroke);
 
   const float innerL = box.left + padX;
@@ -5840,6 +5832,11 @@ void paintTableCard() {
   g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, hdr.bottom),
                   D2D1::Point2F(card.right - 1.0f, hdr.bottom), g->brush, 1.0f);
 
+  if (g->busy) {
+    paintRecognitionProgress(body);
+    return;
+  }
+
   if (g->tables.size() > 1) {
     if (Ctrl* prev = findCtrl(kCtrlTablePrev)) {
       std::wstring label = L"第 " + std::to_wstring(g->activeTable + 1) + L"/" +
@@ -5852,11 +5849,7 @@ void paintTableCard() {
   }
 
   if (g->grid.empty()) {
-    if (g->busy) {
-      paintRecognitionProgress(body, false);
-    } else {
-      drawText(L"识别结果将显示在这里", g->fmtBodyCenter, body, g->theme.textTertiary);
-    }
+    drawText(L"识别结果将显示在这里", g->fmtBodyCenter, body, g->theme.textTertiary);
     return;
   }
 
@@ -6084,10 +6077,6 @@ void paintTableCard() {
     g->hThumbRect = D2D1::RectF(thumbX, cy - h * 0.5f, thumbX + thumbW, cy + h * 0.5f);
     fillRound(g->hThumbRect, h * 0.5f,
               (g->hThumbHot || g->hThumbDown) ? g->theme.scrollThumbHover : g->theme.scrollThumb);
-  }
-
-  if (g->busy) {
-    paintRecognitionProgress(body, true);
   }
 }
 
