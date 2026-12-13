@@ -878,6 +878,8 @@ struct CompSurface {
     release(dcompVisual);
     release(dcompTarget);
     release(dc);
+    w = h = 0;
+    surfaceDpi = 0.0f;
   }
 };
 
@@ -911,6 +913,11 @@ struct AppState {
   ID2D1SolidColorBrush* brush = nullptr;
   ID2D1StrokeStyle* roundStroke = nullptr;
   ID2D1StrokeStyle* dashStroke = nullptr;
+  bool forceWarpRender = false;
+  bool usingWarpRender = false;
+  int consecutivePaintFailures = 0;
+  int consecutivePopupPaintFailures = 0;
+  bool needReloadPreviewAfterDeviceReset = false;
 
   // DirectWrite
   IDWriteFactory* dwrite = nullptr;
@@ -1411,53 +1418,151 @@ class FluentDropTarget final : public IDropTarget {
 // ---------------------------------------------------------------------------
 // Direct2D / DirectComposition Device & Typography
 // ---------------------------------------------------------------------------
-void createDeviceResources() {
-  if (g->d3dDevice) return;
+void clearPdfPreviewCache();
+void stopPdfPreviewRender();
+void startPdfPageRender(int pageIndex);
+void ensureWic();
 
-  D3D_FEATURE_LEVEL level;
+bool isDeviceLostHr(HRESULT hr) {
+  return hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED ||
+         hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
+         hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+void discardDeviceResources(const char* reason, HRESULT hr, bool fallbackToWarp) {
+  HRESULT removedReason = S_OK;
+  if (g->d3dDevice) {
+    removedReason = g->d3dDevice->GetDeviceRemovedReason();
+  }
+  if (fallbackToWarp) {
+    g->forceWarpRender = true;
+  }
+  TR_LOG_WARN("gui",
+              "discarding graphics device reason=%s hr=0x%08lx removed=0x%08lx warp_next=%d",
+              reason ? reason : "unknown", (unsigned long)hr, (unsigned long)removedReason,
+              g->forceWarpRender ? 1 : 0);
+
+  stopPdfPreviewRender();
+  clearPdfPreviewCache();
+  if (g->previewBmp) {
+    release(g->previewBmp);
+    if (!g->imagePath.empty()) {
+      g->needReloadPreviewAfterDeviceReset = true;
+    }
+  } else if (!g->imagePath.empty() && (g->imgPixelW > 0 || g->pdfPageCount > 0)) {
+    g->needReloadPreviewAfterDeviceReset = true;
+  }
+
+  g->popupSurface.releaseAll();
+
+  if (g->dc) g->dc->SetTarget(nullptr);
+  release(g->backBufferBmp);
+  release(g->swapChain);
+  release(g->brush);
+  release(g->roundStroke);
+  release(g->dashStroke);
+  release(g->dcompVisual);
+  release(g->dcompTarget);
+  release(g->dcompDevice);
+  release(g->dc);
+  release(g->d2dDevice);
+  release(g->d2dFactory);
+  release(g->dxgiFactory);
+  release(g->dxgiDevice);
+  release(g->d3dDevice);
+
+  g->surfaceW = g->surfaceH = 0;
+  g->surfaceDpi = 0.0f;
+  g->usingWarpRender = false;
+}
+
+void createDeviceResources() {
+  if (g->d3dDevice) {
+    HRESULT removed = g->d3dDevice->GetDeviceRemovedReason();
+    if (SUCCEEDED(removed)) return;
+    discardDeviceResources("device_removed_check", removed, true);
+  }
+
+  D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
   const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
                                       D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
   UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
-                                 ARRAYSIZE(levels), D3D11_SDK_VERSION, &g->d3dDevice, &level,
-                                 nullptr);
-  if (FAILED(hr)) {
-    D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, ARRAYSIZE(levels),
-                      D3D11_SDK_VERSION, &g->d3dDevice, &level, nullptr);
+  HRESULT hr = E_FAIL;
+  bool usedWarp = false;
+  if (!g->forceWarpRender) {
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
+                           ARRAYSIZE(levels), D3D11_SDK_VERSION, &g->d3dDevice, &level, nullptr);
   }
-  if (!g->d3dDevice) return;
+  if (FAILED(hr) || !g->d3dDevice) {
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels,
+                           ARRAYSIZE(levels), D3D11_SDK_VERSION, &g->d3dDevice, &level, nullptr);
+    usedWarp = SUCCEEDED(hr) && g->d3dDevice != nullptr;
+    if (usedWarp) g->forceWarpRender = true;
+  }
+  if (!g->d3dDevice) {
+    TR_LOG_ERROR("gui", "D3D11CreateDevice failed hr=0x%08lx force_warp=%d", (unsigned long)hr,
+                 g->forceWarpRender ? 1 : 0);
+    return;
+  }
+  g->usingWarpRender = usedWarp;
 
-  g->d3dDevice->QueryInterface(IID_PPV_ARGS(&g->dxgiDevice));
-  if (g->dxgiDevice) {
+  hr = g->d3dDevice->QueryInterface(IID_PPV_ARGS(&g->dxgiDevice));
+  if (SUCCEEDED(hr) && g->dxgiDevice) {
     IDXGIAdapter* adapter = nullptr;
     if (SUCCEEDED(g->dxgiDevice->GetAdapter(&adapter))) {
-      adapter->GetParent(IID_PPV_ARGS(&g->dxgiFactory));
+      hr = adapter->GetParent(IID_PPV_ARGS(&g->dxgiFactory));
       release(adapter);
+    } else {
+      hr = E_FAIL;
     }
   }
   D2D1_FACTORY_OPTIONS options{};
-  D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &options,
-                    reinterpret_cast<void**>(&g->d2dFactory));
-  g->d2dFactory->CreateDevice(g->dxgiDevice, &g->d2dDevice);
-  g->d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g->dc);
-  g->dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-  g->dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &g->brush);
-
-  D2D1_STROKE_STYLE_PROPERTIES roundProps = D2D1::StrokeStyleProperties(
-      D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
-  g->d2dFactory->CreateStrokeStyle(roundProps, nullptr, 0, &g->roundStroke);
-
-  const float dashes[] = {5.0f, 4.0f};
-  D2D1_STROKE_STYLE_PROPERTIES dashProps = D2D1::StrokeStyleProperties(
-      D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
-      10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f);
-  g->d2dFactory->CreateStrokeStyle(dashProps, dashes, ARRAYSIZE(dashes), &g->dashStroke);
-
-  if (SUCCEEDED(DCompositionCreateDevice(g->dxgiDevice, IID_PPV_ARGS(&g->dcompDevice)))) {
-    g->dcompDevice->CreateTargetForHwnd(g->hwnd, TRUE, &g->dcompTarget);
-    g->dcompDevice->CreateVisual(&g->dcompVisual);
-    g->dcompTarget->SetRoot(g->dcompVisual);
+  if (SUCCEEDED(hr)) {
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &options,
+                           reinterpret_cast<void**>(&g->d2dFactory));
   }
+  if (SUCCEEDED(hr) && g->d2dFactory) {
+    hr = g->d2dFactory->CreateDevice(g->dxgiDevice, &g->d2dDevice);
+  }
+  if (SUCCEEDED(hr) && g->d2dDevice) {
+    hr = g->d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g->dc);
+  }
+  if (SUCCEEDED(hr) && g->dc) {
+    g->dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    hr = g->dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &g->brush);
+  }
+  if (SUCCEEDED(hr) && g->d2dFactory) {
+    D2D1_STROKE_STYLE_PROPERTIES roundProps = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+    g->d2dFactory->CreateStrokeStyle(roundProps, nullptr, 0, &g->roundStroke);
+
+    const float dashes[] = {5.0f, 4.0f};
+    D2D1_STROKE_STYLE_PROPERTIES dashProps = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
+        10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f);
+    g->d2dFactory->CreateStrokeStyle(dashProps, dashes, ARRAYSIZE(dashes), &g->dashStroke);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = DCompositionCreateDevice(g->dxgiDevice, IID_PPV_ARGS(&g->dcompDevice));
+    if (SUCCEEDED(hr) && g->dcompDevice) {
+      hr = g->dcompDevice->CreateTargetForHwnd(g->hwnd, TRUE, &g->dcompTarget);
+      if (SUCCEEDED(hr)) hr = g->dcompDevice->CreateVisual(&g->dcompVisual);
+      if (SUCCEEDED(hr) && g->dcompTarget && g->dcompVisual) {
+        hr = g->dcompTarget->SetRoot(g->dcompVisual);
+      }
+    }
+  }
+  if (FAILED(hr) || !g->dxgiFactory || !g->dc || !g->brush || !g->dcompDevice || !g->dcompTarget ||
+      !g->dcompVisual) {
+    const bool retryWarp = !usedWarp;
+    discardDeviceResources("create_device_resources_failed", hr, retryWarp);
+    if (retryWarp) {
+      createDeviceResources();
+    }
+    return;
+  }
+  TR_LOG_INFO("gui", "graphics device ready renderer=%s feature_level=0x%x",
+              usedWarp ? "warp" : "hardware", (unsigned)level);
 }
 
 void createTextFormats() {
@@ -1561,29 +1666,50 @@ void resizeSurface(UINT pxW, UINT pxH) {
     scDesc.Scaling = DXGI_SCALING_STRETCH;
     scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-    if (FAILED(g->dxgiFactory->CreateSwapChainForComposition(g->dxgiDevice, &scDesc, nullptr,
-                                                             &g->swapChain))) {
+    HRESULT hr = g->dxgiFactory->CreateSwapChainForComposition(g->dxgiDevice, &scDesc, nullptr,
+                                                               &g->swapChain);
+    if (FAILED(hr)) {
+      if (isDeviceLostHr(hr) || !g->usingWarpRender) {
+        discardDeviceResources("create_swapchain_failed", hr, true);
+      }
       return;
     }
     g->dcompVisual->SetContent(g->swapChain);
-    g->dcompDevice->Commit();
+    HRESULT commitHr = g->dcompDevice->Commit();
+    if (FAILED(commitHr) && isDeviceLostHr(commitHr)) {
+      discardDeviceResources("dcomp_commit_failed", commitHr, true);
+      return;
+    }
   } else if (pxW != g->surfaceW || pxH != g->surfaceH) {
-    if (FAILED(g->swapChain->ResizeBuffers(0, pxW, pxH, DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
-      release(g->swapChain);
-      g->surfaceW = g->surfaceH = 0;
-      g->surfaceDpi = 0.0f;
+    HRESULT hr = g->swapChain->ResizeBuffers(0, pxW, pxH, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    if (FAILED(hr)) {
+      if (isDeviceLostHr(hr)) {
+        discardDeviceResources("resize_buffers_device_lost", hr, true);
+      } else {
+        release(g->swapChain);
+        g->surfaceW = g->surfaceH = 0;
+        g->surfaceDpi = 0.0f;
+      }
       return;
     }
   }
 
   IDXGISurface* dxgiSurface = nullptr;
-  if (SUCCEEDED(g->swapChain->GetBuffer(0, IID_PPV_ARGS(&dxgiSurface)))) {
+  HRESULT bufHr = g->swapChain->GetBuffer(0, IID_PPV_ARGS(&dxgiSurface));
+  if (SUCCEEDED(bufHr)) {
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), g->dpi,
         g->dpi);
-    g->dc->CreateBitmapFromDxgiSurface(dxgiSurface, props, &g->backBufferBmp);
+    HRESULT bmpHr = g->dc->CreateBitmapFromDxgiSurface(dxgiSurface, props, &g->backBufferBmp);
     release(dxgiSurface);
+    if (FAILED(bmpHr) && isDeviceLostHr(bmpHr)) {
+      discardDeviceResources("create_backbuffer_bmp_failed", bmpHr, true);
+      return;
+    }
+  } else if (isDeviceLostHr(bufHr)) {
+    discardDeviceResources("get_swapchain_buffer_failed", bufHr, true);
+    return;
   }
 
   if (g->backBufferBmp) {
@@ -4105,7 +4231,15 @@ bool decodePreviewBitmapFromMemory(const std::string& bytes, ID2D1Bitmap** outBm
         SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
                                         WICBitmapDitherTypeNone, nullptr, 0.0,
                                         WICBitmapPaletteTypeCustom))) {
-      ok = SUCCEEDED(g->dc->CreateBitmapFromWicBitmap(converter, nullptr, outBmp));
+      HRESULT bmpHr = g->dc->CreateBitmapFromWicBitmap(converter, nullptr, outBmp);
+      if (FAILED(bmpHr) && (isDeviceLostHr(bmpHr) || !g->usingWarpRender)) {
+        discardDeviceResources("decode_preview_mem_bitmap_failed", bmpHr, true);
+        createDeviceResources();
+        if (g->dc) {
+          bmpHr = g->dc->CreateBitmapFromWicBitmap(converter, nullptr, outBmp);
+        }
+      }
+      ok = SUCCEEDED(bmpHr);
     }
   }
   if (!ok && err) *err = L"PDF 预览解码失败";
@@ -4223,7 +4357,15 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
         SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
                                         WICBitmapDitherTypeNone, nullptr, 0.0,
                                         WICBitmapPaletteTypeCustom))) {
-      ok = SUCCEEDED(g->dc->CreateBitmapFromWicBitmap(converter, nullptr, &g->previewBmp));
+      HRESULT bmpHr = g->dc->CreateBitmapFromWicBitmap(converter, nullptr, &g->previewBmp);
+      if (FAILED(bmpHr) && (isDeviceLostHr(bmpHr) || !g->usingWarpRender)) {
+        discardDeviceResources("load_preview_bitmap_failed", bmpHr, true);
+        createDeviceResources();
+        if (g->dc) {
+          bmpHr = g->dc->CreateBitmapFromWicBitmap(converter, nullptr, &g->previewBmp);
+        }
+      }
+      ok = SUCCEEDED(bmpHr);
     }
   }
   if (!ok && err) *err = L"文件已损坏或格式不受支持";
@@ -4231,6 +4373,44 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
   release(frame);
   release(decoder);
   return ok;
+}
+
+void reloadPreviewAfterDeviceReset() {
+  if (!g->needReloadPreviewAfterDeviceReset || !g->dc) return;
+  g->needReloadPreviewAfterDeviceReset = false;
+  if (g->imagePath.empty()) return;
+
+  if (g->pdfDoc && g->pdfDoc->isOpen()) {
+    startPdfPageRender(g->pdfCurrentPage);
+    return;
+  }
+
+  ensureWic();
+  if (!g->wic) return;
+  IWICBitmapDecoder* decoder = nullptr;
+  IWICBitmapFrameDecode* frame = nullptr;
+  IWICFormatConverter* converter = nullptr;
+  if (SUCCEEDED(g->wic->CreateDecoderFromFilename(g->imagePath.c_str(), nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnDemand, &decoder)) &&
+      SUCCEEDED(decoder->GetFrame(0, &frame))) {
+    UINT w = 0, h = 0;
+    frame->GetSize(&w, &h);
+    if (SUCCEEDED(g->wic->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
+                                        WICBitmapDitherTypeNone, nullptr, 0.0,
+                                        WICBitmapPaletteTypeCustom))) {
+      ID2D1Bitmap* newBmp = nullptr;
+      if (SUCCEEDED(g->dc->CreateBitmapFromWicBitmap(converter, nullptr, &newBmp))) {
+        release(g->previewBmp);
+        g->previewBmp = newBmp;
+        g->imgPixelW = w;
+        g->imgPixelH = h;
+      }
+    }
+  }
+  release(converter);
+  release(frame);
+  release(decoder);
 }
 
 void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
@@ -5210,9 +5390,11 @@ void paintPreviewCard() {
     fillRound(D2D1::RectF(dst.left - 1.0f, dst.top - 1.0f, dst.right + 1.0f, dst.bottom + 2.0f),
               2.0f, rgba(0, 0, 0, g->dark ? 0.42f : 0.12f));
 
+    // Use LINEAR rather than HIGH_QUALITY_CUBIC: Direct2D's multi-pass bicubic shader triggers
+    // VRAM corruption / TDR on some integrated and hybrid GPU drivers with DirectComposition.
     D2D1_INTERPOLATION_MODE interp = (effectiveScale >= 4.0f)
                                          ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-                                         : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+                                         : D2D1_INTERPOLATION_MODE_LINEAR;
     g->dc->DrawBitmap(g->previewBmp, dst, 1.0f, interp, nullptr, nullptr);
 
     setBrush(g->dark ? rgba(255, 255, 255, 0.12f) : rgba(0, 0, 0, 0.10f));
@@ -7429,6 +7611,9 @@ void paint() {
   createDeviceResources();
   createTextFormats();
   if (!g->dc || !g->dcompDevice) return;
+  if (g->needReloadPreviewAfterDeviceReset) {
+    reloadPreviewAfterDeviceReset();
+  }
 
   RECT rc{};
   GetClientRect(g->hwnd, &rc);
@@ -7439,7 +7624,13 @@ void paint() {
   layoutModals();  // keep modal geometry in sync with the actual draw size
 
   resizeSurface(pxW, pxH);
-  if (!g->swapChain || !g->backBufferBmp) return;
+  if (!g->swapChain || !g->backBufferBmp) {
+    if (!g->d3dDevice && g->consecutivePaintFailures < 3) {
+      ++g->consecutivePaintFailures;
+      InvalidateRect(g->hwnd, nullptr, FALSE);
+    }
+    return;
+  }
 
   g->dc->SetTarget(g->backBufferBmp);
   g->dc->SetDpi(g->dpi, g->dpi);
@@ -7465,14 +7656,23 @@ void paint() {
   HRESULT hr = g->dc->EndDraw();
   g->dc->SetTarget(nullptr);
   if (FAILED(hr)) {
-    release(g->backBufferBmp);
-    release(g->swapChain);
-    g->surfaceW = g->surfaceH = 0;
-    g->surfaceDpi = 0.0f;
-    InvalidateRect(g->hwnd, nullptr, FALSE);
+    ++g->consecutivePaintFailures;
+    discardDeviceResources("end_draw_failed", hr, true);
+    if (g->consecutivePaintFailures <= 3) {
+      InvalidateRect(g->hwnd, nullptr, FALSE);
+    }
     return;
   }
-  g->swapChain->Present(0, 0);
+  HRESULT presentHr = g->swapChain->Present(0, 0);
+  if (FAILED(presentHr) && presentHr != DXGI_STATUS_OCCLUDED) {
+    ++g->consecutivePaintFailures;
+    discardDeviceResources("present_failed", presentHr, true);
+    if (g->consecutivePaintFailures <= 3) {
+      InvalidateRect(g->hwnd, nullptr, FALSE);
+    }
+    return;
+  }
+  g->consecutivePaintFailures = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -8221,8 +8421,13 @@ void commitCapturedShortcut(int slot, UINT mods, UINT vk) {
 
 void showMainWindow() {
   if (!g->hwnd) return;
+  if (g->d3dDevice && FAILED(g->d3dDevice->GetDeviceRemovedReason())) {
+    discardDeviceResources("device_removed_on_show", g->d3dDevice->GetDeviceRemovedReason(), true);
+  }
+  g->consecutivePaintFailures = 0;
   ShowWindow(g->hwnd, IsIconic(g->hwnd) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(g->hwnd);
+  InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 void addTrayIcon() {
@@ -8643,28 +8848,50 @@ void resizeCompSurface(CompSurface& s, UINT pxW, UINT pxH) {
     scDesc.Scaling = DXGI_SCALING_STRETCH;
     scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-    if (FAILED(g->dxgiFactory->CreateSwapChainForComposition(g->dxgiDevice, &scDesc, nullptr,
-                                                             &s.swapChain))) {
+    HRESULT hr = g->dxgiFactory->CreateSwapChainForComposition(g->dxgiDevice, &scDesc, nullptr,
+                                                               &s.swapChain);
+    if (FAILED(hr)) {
+      if (isDeviceLostHr(hr) || !g->usingWarpRender) {
+        discardDeviceResources("popup_create_swapchain_failed", hr, true);
+      }
       return;
     }
     s.dcompVisual->SetContent(s.swapChain);
-    g->dcompDevice->Commit();
+    HRESULT commitHr = g->dcompDevice->Commit();
+    if (FAILED(commitHr) && isDeviceLostHr(commitHr)) {
+      discardDeviceResources("popup_dcomp_commit_failed", commitHr, true);
+      return;
+    }
   } else if (pxW != s.w || pxH != s.h) {
-    if (FAILED(s.swapChain->ResizeBuffers(0, pxW, pxH, DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
-      release(s.swapChain);
-      s.w = s.h = 0;
+    HRESULT hr = s.swapChain->ResizeBuffers(0, pxW, pxH, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    if (FAILED(hr)) {
+      if (isDeviceLostHr(hr)) {
+        discardDeviceResources("popup_resize_buffers_device_lost", hr, true);
+      } else {
+        release(s.swapChain);
+        s.w = s.h = 0;
+        s.surfaceDpi = 0.0f;
+      }
       return;
     }
   }
 
   IDXGISurface* dxgiSurface = nullptr;
-  if (SUCCEEDED(s.swapChain->GetBuffer(0, IID_PPV_ARGS(&dxgiSurface)))) {
+  HRESULT bufHr = s.swapChain->GetBuffer(0, IID_PPV_ARGS(&dxgiSurface));
+  if (SUCCEEDED(bufHr)) {
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), s.dpi,
         s.dpi);
-    s.dc->CreateBitmapFromDxgiSurface(dxgiSurface, props, &s.bmp);
+    HRESULT bmpHr = s.dc->CreateBitmapFromDxgiSurface(dxgiSurface, props, &s.bmp);
     release(dxgiSurface);
+    if (FAILED(bmpHr) && isDeviceLostHr(bmpHr)) {
+      discardDeviceResources("popup_create_bmp_failed", bmpHr, true);
+      return;
+    }
+  } else if (isDeviceLostHr(bufHr)) {
+    discardDeviceResources("popup_get_buffer_failed", bufHr, true);
+    return;
   }
   if (s.bmp) {
     s.w = pxW;
@@ -8711,13 +8938,25 @@ bool drawOnCompSurface(CompSurface& s, DrawFn&& draw) {
   g->dpi = savedDpi;
 
   if (FAILED(hr)) {
-    release(s.bmp);
-    release(s.swapChain);
-    s.w = s.h = 0;
-    InvalidateRect(s.hwnd, nullptr, FALSE);
+    ++g->consecutivePopupPaintFailures;
+    discardDeviceResources("popup_end_draw_failed", hr, true);
+    if (g->consecutivePopupPaintFailures <= 3) {
+      InvalidateRect(s.hwnd, nullptr, FALSE);
+      if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+    }
     return false;
   }
-  s.swapChain->Present(0, 0);
+  HRESULT presentHr = s.swapChain->Present(0, 0);
+  if (FAILED(presentHr) && presentHr != DXGI_STATUS_OCCLUDED) {
+    ++g->consecutivePopupPaintFailures;
+    discardDeviceResources("popup_present_failed", presentHr, true);
+    if (g->consecutivePopupPaintFailures <= 3) {
+      InvalidateRect(s.hwnd, nullptr, FALSE);
+      if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+    }
+    return false;
+  }
+  g->consecutivePopupPaintFailures = 0;
   return true;
 }
 
@@ -11393,17 +11632,30 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
       if (existing) {
         // This process was just launched by the user, so it holds the foreground right; pass
         // that right to the running instance so it can raise itself out of the tray.
+        // Use SendMessageTimeoutW with SMTO_ABORTIFHUNG so a hung background instance cannot
+        // silently swallow the user's launch.
         DWORD pid = 0;
         GetWindowThreadProcessId(existing, &pid);
         AllowSetForegroundWindow(pid);
-        PostMessageW(existing, WM_APP_ACTIVATE, 0, 0);
-        CloseHandle(instanceMutex);
-        return 0;
+        DWORD_PTR res = 0;
+        if (SendMessageTimeoutW(existing, WM_APP_ACTIVATE, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                                1500, &res) != 0) {
+          CloseHandle(instanceMutex);
+          return 0;
+        }
       }
     }
   }
 
   g = new AppState();
+  {
+    wchar_t warpEnv[16] = {};
+    const bool envWarp = GetEnvironmentVariableW(L"SNAP2EXCEL_WARP", warpEnv, ARRAYSIZE(warpEnv)) > 0 &&
+                         warpEnv[0] != L'0';
+    if ((lpCmdLine && wcsstr(lpCmdLine, L"--software-render") != nullptr) || envWarp) {
+      g->forceWarpRender = true;
+    }
+  }
   loadHotkeySettings();  // persisted global-hotkey config (falls back to the defaults)
 
   // Effective config (downloaded copy next to the exe, else embedded). Must be loaded
