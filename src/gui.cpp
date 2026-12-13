@@ -811,6 +811,7 @@ struct Ctrl {
   bool hot = false;
   bool down = false;
   float hoverAnim = 0.0f;
+  bool inSidebarScroll = false;
 };
 
 enum class InfoSeverity { None, Info, Warning, Success, Error };
@@ -834,6 +835,7 @@ struct Layout {
   D2D1_RECT_F capMin{}, capMax{}, capClose{};
   D2D1_RECT_F sidebar{};
   D2D1_RECT_F modelCard{};
+  D2D1_RECT_F modelCardViewport{};
   float modelOptionsDividerY = 0.0f;
   D2D1_RECT_F infoBar{};
   D2D1_RECT_F previewCard{};
@@ -1141,6 +1143,10 @@ struct AppState {
   bool vThumbHot = false, vThumbDown = false;
   bool hThumbHot = false, hThumbDown = false;
   float thumbDragOffset = 0.0f;
+  float sidebarScrollY = 0.0f;
+  float sidebarMaxScrollY = 0.0f;
+  D2D1_RECT_F sidebarThumbRect{};
+  bool sidebarThumbHot = false, sidebarThumbDown = false;
 
   // Recognition progress & animations
   bool busy = false;
@@ -2740,6 +2746,7 @@ void layoutUI() {
   }
 
   // Column 1 (Left): Model Configuration & Recognition/Export Actions
+  for (Ctrl& c : g->controls) c.inSidebarScroll = false;
   g->layout.sidebar = D2D1::RectF(0, titleH, sidebarW, H);
   const float sx = pad;
   const float sw = sidebarW - 2 * pad;
@@ -2751,7 +2758,10 @@ void layoutUI() {
 
   auto placeCombo = [&](int id) {
     cy += 17.0f;
-    if (Ctrl* c = findCtrl(id)) c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+    if (Ctrl* c = findCtrl(id)) {
+      c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+      c->inSidebarScroll = true;
+    }
     cy += 31.0f + 5.0f;
   };
   const bool paddleCloud = sourceIsPaddleCloud();
@@ -2759,7 +2769,10 @@ void layoutUI() {
 
   auto placeEdit = [&](int id) {
     cy += 17.0f;
-    if (Ctrl* e = findCtrl(id)) e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+    if (Ctrl* e = findCtrl(id)) {
+      e->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 31.0f);
+      e->inSidebarScroll = true;
+    }
     cy += 31.0f + 5.0f;
   };
 
@@ -2770,15 +2783,19 @@ void layoutUI() {
   if (!tencent && !vlm) placeCombo(kCtrlComboOcrDevice);
   if (paddleCloud && !vlm) {
     placeEdit(kCtrlCloudTokenEdit);
-    if (Ctrl* b = findCtrl(kCtrlCloudTokenSave))
+    if (Ctrl* b = findCtrl(kCtrlCloudTokenSave)) {
       b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+      b->inSidebarScroll = true;
+    }
     cy += 30.0f + 6.0f;
   }
   if (tencent) {
     placeEdit(kCtrlTencentIdEdit);
     placeEdit(kCtrlTencentKeyEdit);
-    if (Ctrl* b = findCtrl(kCtrlTencentSave))
+    if (Ctrl* b = findCtrl(kCtrlTencentSave)) {
       b->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 30.0f);
+      b->inSidebarScroll = true;
+    }
     cy += 30.0f + 6.0f;
   }
   if (!tencent && !vlm) placeCombo(kCtrlComboStruct);
@@ -2793,6 +2810,7 @@ void layoutUI() {
   g->layout.enhanceHeader = D2D1::RectF(innerX, cy, innerX + innerW - 42.0f, cy + 18.0f);
   if (Ctrl* clr = findCtrl(kCtrlEnhanceClear)) {
     clr->rect = D2D1::RectF(innerX + innerW - 38.0f, cy - 1.0f, innerX + innerW + 2.0f, cy + 19.0f);
+    clr->inSidebarScroll = true;
   }
   cy += 21.0f;
   if (!tencent) {
@@ -2800,9 +2818,11 @@ void layoutUI() {
     const float rowGap = 6.0f;
     if (Ctrl* au = findCtrl(kCtrlEnhanceAuto)) {
       au->rect = D2D1::RectF(innerX, cy, innerX + autoW, cy + 29.0f);
+      au->inSidebarScroll = true;
     }
     if (Ctrl* pm = findCtrl(kCtrlComboPreprocessMode)) {
       pm->rect = D2D1::RectF(innerX + autoW + rowGap, cy, innerX + innerW, cy + 29.0f);
+      pm->inSidebarScroll = true;
     }
     cy += 29.0f + 6.0f;
   }
@@ -2815,23 +2835,47 @@ void layoutUI() {
       const float x0 = innerX + (float)col * (chipW3 + chipGap);
       const float y0 = cy + (float)row * (chipH + chipGap);
       c->rect = D2D1::RectF(x0, y0, x0 + chipW3, y0 + chipH);
+      c->inSidebarScroll = true;
     }
   }
   cy += 2.0f * chipH + chipGap + 6.0f;
 
   if (Ctrl* c = findCtrl(kCtrlToggleAutoCopy)) {
     c->rect = D2D1::RectF(innerX - 4.0f, cy, innerX + innerW + 4.0f, cy + 26.0f);
+    c->inSidebarScroll = true;
   }
   cy += 26.0f + 5.0f;
 
   if (Ctrl* c = findCtrl(kCtrlResetModels)) {
     c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 28.0f);
+    c->inSidebarScroll = true;
   }
   cy += 28.0f + 8.0f;
-  g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cy);
 
+  // Keep primary action buttons pinned at the bottom of the sidebar; when the window is short,
+  // shrink modelCard to fit above them and let its interior scroll cleanly.
   const float bottomGroupH = 42.0f + 10.0f + 36.0f + 8.0f + 36.0f;
-  float by = std::max(cy + 8.0f, H - pad - bottomGroupH);
+  const float maxCardBottom = std::max(cardTop + 96.0f, H - pad - bottomGroupH - 10.0f);
+  const float naturalCardBottom = cy;
+  const float cardBottom = std::min(naturalCardBottom, maxCardBottom);
+  g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cardBottom);
+  g->layout.modelCardViewport = D2D1::RectF(
+      sx + 1.0f, cardTop + 33.0f, sx + sw - 1.0f, std::max(cardTop + 33.0f, cardBottom - 2.0f));
+  g->sidebarMaxScrollY = std::max(0.0f, naturalCardBottom - cardBottom);
+  g->sidebarScrollY = std::clamp(g->sidebarScrollY, 0.0f, g->sidebarMaxScrollY);
+  if (g->sidebarScrollY > 0.0f) {
+    g->layout.modelOptionsDividerY -= g->sidebarScrollY;
+    g->layout.enhanceHeader.top -= g->sidebarScrollY;
+    g->layout.enhanceHeader.bottom -= g->sidebarScrollY;
+    for (Ctrl& c : g->controls) {
+      if (c.inSidebarScroll) {
+        c.rect.top -= g->sidebarScrollY;
+        c.rect.bottom -= g->sidebarScrollY;
+      }
+    }
+  }
+
+  float by = std::max(cardBottom + 10.0f, H - pad - bottomGroupH);
   if (Ctrl* c = findCtrl(kCtrlRunOrCancel)) c->rect = D2D1::RectF(sx, by, sx + sw, by + 42.0f);
   by += 42.0f + 10.0f;
   if (Ctrl* c = findCtrl(kCtrlExportXlsx)) {
@@ -5149,6 +5193,7 @@ void paintTitleBar() {
 
 void paintSidebarSurface() {
   const D2D1_RECT_F& mc = g->layout.modelCard;
+  const D2D1_RECT_F& vp = g->layout.modelCardViewport;
   fillRound(mc, kRadiusCard, g->theme.cardFill);
   strokeRound(mc, kRadiusCard, 1.0f, g->theme.cardStroke);
   drawText(L"识别配置", g->fmtSection,
@@ -5157,15 +5202,19 @@ void paintSidebarSurface() {
   setBrush(g->theme.divider);
   g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, mc.top + 32.0f),
                   D2D1::Point2F(mc.right - 12.0f, mc.top + 32.0f), g->brush, 1.0f);
-  if (g->layout.modelOptionsDividerY > mc.top + 40.0f &&
-      g->layout.modelOptionsDividerY < mc.bottom - 10.0f) {
-    g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, g->layout.modelOptionsDividerY),
-                    D2D1::Point2F(mc.right - 12.0f, g->layout.modelOptionsDividerY), g->brush,
-                    1.0f);
-  }
-  if (g->layout.enhanceHeader.bottom > g->layout.enhanceHeader.top) {
-    drawText(L"图像增强", g->fmtCaption, g->layout.enhanceHeader,
-             sourceIsTencent() ? g->theme.textDisabled : g->theme.textSecondary);
+  if (vp.bottom > vp.top) {
+    g->dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if (g->layout.modelOptionsDividerY > vp.top && g->layout.modelOptionsDividerY < vp.bottom) {
+      setBrush(g->theme.divider);
+      g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, g->layout.modelOptionsDividerY),
+                      D2D1::Point2F(mc.right - 12.0f, g->layout.modelOptionsDividerY), g->brush,
+                      1.0f);
+    }
+    if (g->layout.enhanceHeader.bottom > vp.top && g->layout.enhanceHeader.top < vp.bottom) {
+      drawText(L"图像增强", g->fmtCaption, g->layout.enhanceHeader,
+               sourceIsTencent() ? g->theme.textDisabled : g->theme.textSecondary);
+    }
+    g->dc->PopAxisAlignedClip();
   }
 }
 
@@ -6081,11 +6130,11 @@ void paintTableCard() {
 }
 
 void paintControls() {
-  for (int i = 0; i < (int)g->controls.size(); ++i) {
+  auto paintOne = [&](int i) {
     const Ctrl& c = g->controls[i];
-    if (!c.visible) continue;
+    if (!c.visible) return;
     const D2D1_RECT_F& r = c.rect;
-    if (r.right <= r.left || r.bottom <= r.top) continue;
+    if (r.right <= r.left || r.bottom <= r.top) return;
 
     if (c.kind == CtrlKind::Chip) {
       const float rad = 5.0f;
@@ -6110,7 +6159,7 @@ void paintControls() {
         D2D1_COLOR_F fg = c.hot ? g->theme.textPrimary : g->theme.textSecondary;
         drawText(c.label, g->fmtCaptionWrapCenter, r, fg);
       }
-      continue;
+      return;
     }
 
     if (c.kind == CtrlKind::Toggle) {
@@ -6152,7 +6201,7 @@ void paintControls() {
                             : (c.hot ? g->theme.textPrimary : g->theme.textSecondary));
         g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swL + 9.0f, midY), 5.5f, 5.5f), g->brush);
       }
-      continue;
+      return;
     }
 
     if (c.kind == CtrlKind::Edit) {
@@ -6214,7 +6263,7 @@ void paintControls() {
         drawIcon(c.masked ? IconKind::Eye : IconKind::EyeOff, r.right - 15.0f,
                  (r.top + r.bottom) * 0.5f, 15.0f, eyeCol);
       }
-      continue;
+      return;
     }
 
     if (c.kind == CtrlKind::Combo) {
@@ -6242,7 +6291,7 @@ void paintControls() {
       }
       drawChevronDown(r.right - 15.0f, (r.top + r.bottom) * 0.5f, 10.0f,
                       c.enabled ? g->theme.textSecondary : g->theme.textDisabled);
-      continue;
+      return;
     }
 
     D2D1_COLOR_F fill = g->theme.ctrlFill;
@@ -6325,6 +6374,39 @@ void paintControls() {
       drawText(c.label, (r.bottom - r.top <= 22.0f) ? g->fmtCaptionWrapCenter : g->fmtBodyCenter, r,
                fg);
     }
+  };
+
+  for (int i = 0; i < (int)g->controls.size(); ++i) {
+    if (!g->controls[i].inSidebarScroll) paintOne(i);
+  }
+
+  const D2D1_RECT_F& vp = g->layout.modelCardViewport;
+  if (vp.bottom > vp.top) {
+    g->dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (int i = 0; i < (int)g->controls.size(); ++i) {
+      const Ctrl& c = g->controls[i];
+      if (!c.inSidebarScroll || !c.visible) continue;
+      if (c.rect.bottom < vp.top || c.rect.top - 22.0f > vp.bottom) continue;
+      paintOne(i);
+    }
+    g->dc->PopAxisAlignedClip();
+  }
+
+  // Slim Fluent vertical scrollbar for modelCard when the window is shorter than its content.
+  g->sidebarThumbRect = D2D1::RectF(0, 0, 0, 0);
+  if (g->sidebarMaxScrollY > 0.5f && vp.bottom > vp.top) {
+    const float viewH = std::max(1.0f, vp.bottom - vp.top);
+    const float trackTop = vp.top + 4.0f;
+    const float trackH = std::max(1.0f, (vp.bottom - 4.0f) - trackTop);
+    const float thumbH = std::max(28.0f, trackH * (viewH / (viewH + g->sidebarMaxScrollY)));
+    const float thumbY =
+        trackTop + (trackH - thumbH) * (g->sidebarScrollY / g->sidebarMaxScrollY);
+    const float w = (g->sidebarThumbHot || g->sidebarThumbDown) ? 5.5f : 3.5f;
+    const float cx = g->layout.modelCard.right - 5.5f;
+    g->sidebarThumbRect = D2D1::RectF(cx - w * 0.5f, thumbY, cx + w * 0.5f, thumbY + thumbH);
+    fillRound(g->sidebarThumbRect, w * 0.5f,
+              (g->sidebarThumbHot || g->sidebarThumbDown) ? g->theme.scrollThumbHover
+                                                          : g->theme.scrollThumb);
   }
 }
 
@@ -7676,6 +7758,7 @@ int hitControl(float x, float y) {
   for (int i = (int)g->controls.size() - 1; i >= 0; --i) {
     const Ctrl& c = g->controls[i];
     if (!c.visible) continue;
+    if (c.inSidebarScroll && !ptInRect(g->layout.modelCardViewport, x, y)) continue;
     if (ptInRect(c.rect, x, y)) return i;
   }
   return -1;
@@ -9811,8 +9894,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
       float scale = g ? (g->dpi / 96.0f) : 1.0f;
-      mmi->ptMinTrackSize.x = (LONG)(960.0f * scale);
-      mmi->ptMinTrackSize.y = (LONG)(700.0f * scale);
+      mmi->ptMinTrackSize.x = (LONG)(840.0f * scale);
+      mmi->ptMinTrackSize.y = (LONG)(600.0f * scale);
       return 0;
     }
 
@@ -10029,6 +10112,20 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
+      if (g->sidebarThumbDown && g->sidebarMaxScrollY > 0.5f) {
+        const D2D1_RECT_F& vp = g->layout.modelCardViewport;
+        const float trackTop = vp.top + 4.0f;
+        const float trackH = std::max(1.0f, (vp.bottom - 4.0f) - trackTop);
+        const float thumbH = g->sidebarThumbRect.bottom - g->sidebarThumbRect.top;
+        float frac = (trackH > thumbH)
+                         ? ((dp.y - g->thumbDragOffset - trackTop) / (trackH - thumbH))
+                         : 0.0f;
+        g->sidebarScrollY = std::clamp(frac * g->sidebarMaxScrollY, 0.0f, g->sidebarMaxScrollY);
+        layoutUI();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+
       if (g->vThumbDown && g->maxScrollY > 0.5f) {
         const float trackTop = g->layout.tableBody.top + kGridColHeaderH + 2.0f;
         const float trackH =
@@ -10085,6 +10182,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       for (Ctrl& e : g->controls) {
         if (e.kind != CtrlKind::Edit) continue;
         bool eh = e.visible && e.enabled && e.revealable && !e.text.empty() &&
+                  (!e.inSidebarScroll || ptInRect(g->layout.modelCardViewport, dp.x, dp.y)) &&
                   dp.x >= e.rect.right - 30.0f &&
                   dp.x <= e.rect.right && dp.y >= e.rect.top && dp.y <= e.rect.bottom;
         if (eh != e.eyeHot) {
@@ -10093,13 +10191,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
       }
 
+      bool sbHot = g->sidebarMaxScrollY > 0.5f &&
+                   ptInRect(D2D1::RectF(g->sidebarThumbRect.left - 4.0f, g->sidebarThumbRect.top,
+                                        g->sidebarThumbRect.right + 4.0f, g->sidebarThumbRect.bottom),
+                            dp.x, dp.y);
       bool vHot = ptInRect(D2D1::RectF(g->vThumbRect.left - 3, g->vThumbRect.top,
                                        g->vThumbRect.right + 3, g->vThumbRect.bottom),
                            dp.x, dp.y);
       bool hHot = ptInRect(D2D1::RectF(g->hThumbRect.left, g->hThumbRect.top - 3,
                                        g->hThumbRect.right, g->hThumbRect.bottom + 3),
                            dp.x, dp.y);
-      if (vHot != g->vThumbHot || hHot != g->hThumbHot) {
+      if (sbHot != g->sidebarThumbHot || vHot != g->vThumbHot || hHot != g->hThumbHot) {
+        g->sidebarThumbHot = sbHot;
         g->vThumbHot = vHot;
         g->hThumbHot = hHot;
         dirty = true;
@@ -10151,10 +10254,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ensureAnimTimer();
         dirty = true;
       }
-      if (g->hotCaptionBtn != 0 || g->splitterHot || g->vThumbHot || g->hThumbHot ||
-          g->hoverRow >= 0 || g->hoverCol >= 0) {
+      if (g->hotCaptionBtn != 0 || g->splitterHot || g->sidebarThumbHot || g->vThumbHot ||
+          g->hThumbHot || g->hoverRow >= 0 || g->hoverCol >= 0) {
         g->hotCaptionBtn = 0;
         g->splitterHot = false;
+        g->sidebarThumbHot = false;
         g->vThumbHot = false;
         g->hThumbHot = false;
         g->hoverRow = -1;
@@ -10292,6 +10396,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
+      if (g->sidebarThumbHot) {
+        g->sidebarThumbDown = true;
+        g->thumbDragOffset = dp.y - g->sidebarThumbRect.top;
+        g->openCombo = -1;
+        return 0;
+      }
       if (g->vThumbHot) {
         g->vThumbDown = true;
         g->thumbDragOffset = dp.y - g->vThumbRect.top;
@@ -10575,10 +10685,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
       int ctrl = g->activeCtrl;
-      bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->vThumbDown || g->hThumbDown;
+      bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->sidebarThumbDown ||
+                        g->vThumbDown || g->hThumbDown;
       g->activeCtrl = -1;
       g->splitterDragging = false;
       g->panningPreview = false;
+      g->sidebarThumbDown = false;
       g->vThumbDown = false;
       g->hThumbDown = false;
       ReleaseCapture();
@@ -10615,6 +10727,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->settingsDown = kSetHitNone;
       g->splitterDragging = false;
       g->panningPreview = false;
+      g->sidebarThumbDown = false;
       g->vThumbDown = false;
       g->hThumbDown = false;
       for (Ctrl& c : g->controls) c.down = false;
@@ -10633,6 +10746,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           float step = (delta > 0 ? -1.0f : 1.0f) * 68.0f;
           g->comboScrollY = std::clamp(g->comboScrollY + step, 0.0f, g->comboMaxScrollY);
           g->hotPopupItem = hitPopupItem(dp.x, dp.y);
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+
+      if (g->sidebarMaxScrollY > 0.5f && ptInRect(g->layout.modelCard, dp.x, dp.y)) {
+        float step = (delta > 0 ? -1.0f : 1.0f) * 48.0f;
+        float next = std::clamp(g->sidebarScrollY + step, 0.0f, g->sidebarMaxScrollY);
+        if (next != g->sidebarScrollY) {
+          g->sidebarScrollY = next;
+          g->openCombo = -1;
+          layoutUI();
           InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
