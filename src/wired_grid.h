@@ -1316,7 +1316,8 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
   // In column-crushed recovery mode, require a wider inter-column gutter so normal
   // in-cell word spaces (e.g., timestamps or phrases) are never split into fake columns.
   const int minBandGap =
-      colsCrushedMode ? std::max(8, (int)std::lround(medH * 0.65)) : 4;
+      colsCrushedMode ? std::max(8, (int)std::lround(medH * 0.65))
+                      : std::max(6, (int)std::lround(medH * 0.45));
   std::vector<std::pair<int, int>> mergedBands;
   for (const auto& b : colBands) {
     if (!mergedBands.empty() && b.first - mergedBands.back().second < minBandGap)
@@ -1344,6 +1345,10 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
       colsCrushedMode && outerCols > 0 && C > outerCols && R <= outerRows + 2;
   if (!recoversRows && !recoversSingleDroppedRow && !recoversText && !recoversCrushedCols)
     return false;
+  // Never collapse a multi-column neural grid into fewer columns unless the neural grid
+  // severely dropped text: multi-line wrapped cells bridge column gutters and make 1-D
+  // X-projection merge real columns while shattering wrapped rows.
+  if (outerCols >= 3 && C < outerCols && !recoversText) return false;
 
   TableResult res;
   res.tableCls = "wireless_table";

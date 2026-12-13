@@ -966,19 +966,19 @@ inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<Ocr
     medH = hs[hs.size() / 2];
   }
 
-  std::vector<double> xc, yc;
+  std::vector<double> yc;
   for (const auto& b : ocrBoxes) {
     if (b.text.empty()) continue;
-    const double w = b.rect.x2 - b.rect.x1, h = b.rect.y2 - b.rect.y1;
-    if (w < 0.35 * imgW) xc.push_back((b.rect.x1 + b.rect.x2) * 0.5);
+    const double h = b.rect.y2 - b.rect.y1;
     if (h < 0.5 * imgH) yc.push_back((b.rect.y1 + b.rect.y2) * 0.5);
   }
-  std::vector<double> colC = cluster1DCenters(xc, std::max(8.0, 0.02 * imgW));
   const std::vector<double> rowC = cluster1DCenters(yc, std::max(6.0, 0.6 * medH));
-  // Fallback for left-aligned, right-aligned, or sparse pure-borderless tables where
-  // varying cell widths scatter box centers: detect vertical whitespace gutters between
-  // horizontal OCR spans (ignoring wide title boxes spanning > 45% of image width).
-  if ((int)colC.size() <= outerCols && imgW >= 120.0) {
+  // Discover columns via vertical whitespace gutters between horizontal OCR spans
+  // (ignoring wide title boxes spanning > 45% of image width). Unlike 1-D x-center
+  // clustering, span projection preserves left- and right-aligned columns where short
+  // headers and wide values share an edge but have very different centers.
+  std::vector<std::pair<int, int>> colSpans;
+  if (imgW >= 120.0) {
     const int W = bgr.cols;
     std::vector<int> cover((size_t)W, 0);
     for (const auto& b : ocrBoxes) {
@@ -989,8 +989,7 @@ inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<Ocr
       const int x1 = std::clamp((int)std::ceil(b.rect.x2), x0 + 1, W);
       for (int x = x0; x < x1; ++x) ++cover[(size_t)x];
     }
-    const int minGutter = std::max(6, (int)std::lround(medH * 0.45));
-    std::vector<double> gutterCols;
+    const int minGutter = std::max(6, (int)std::lround(medH * 0.55));
     int x = 0;
     while (x < W) {
       while (x < W && cover[(size_t)x] == 0) ++x;
@@ -1007,11 +1006,10 @@ inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<Ocr
           if (x - gapStart >= minGutter) break;
         }
       }
-      if (segEnd > segStart) gutterCols.push_back(0.5 * (double)(segStart + segEnd));
+      if (segEnd > segStart) colSpans.push_back({segStart, segEnd});
     }
-    if ((int)gutterCols.size() > (int)colC.size()) colC = std::move(gutterCols);
   }
-  const int K = (int)colC.size(), R = (int)rowC.size();
+  const int K = (int)colSpans.size(), R = (int)rowC.size();
   if (K <= outerCols || K < 3) return false;   // must recover at least one column
   if (K > outerCols * 2 + 4) return false;     // guard against overshoot
   // Only refine COLUMNS: the row segmentation must already be correct. This prevents the
@@ -1031,6 +1029,27 @@ inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<Ocr
     return bi;
   };
 
+  auto bestCol = [&](double x1, double x2) {
+    int bestIdx = 0;
+    double bestOv = -1.0;
+    const double cx = 0.5 * (x1 + x2);
+    double bestDist = 1e18;
+    for (int i = 0; i < K; ++i) {
+      const double ov = std::min(x2, (double)colSpans[(size_t)i].second) -
+                        std::max(x1, (double)colSpans[(size_t)i].first);
+      if (ov > bestOv) {
+        bestOv = ov;
+        bestIdx = i;
+      }
+      const double d = std::fabs(0.5 * (colSpans[(size_t)i].first + colSpans[(size_t)i].second) - cx);
+      if (bestOv <= 0.0 && d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+
   struct Cell {
     std::vector<std::pair<double, double>> pos;
     std::vector<std::string> txt;
@@ -1038,7 +1057,7 @@ inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<Ocr
   std::vector<Cell> cells((size_t)R * (size_t)K);
   for (const auto& b : ocrBoxes) {
     if (b.text.empty()) continue;
-    const int c = nearest(colC, (b.rect.x1 + b.rect.x2) * 0.5);
+    const int c = bestCol(b.rect.x1, b.rect.x2);
     const int r = nearest(rowC, (b.rect.y1 + b.rect.y2) * 0.5);
     Cell& cell = cells[(size_t)r * (size_t)K + (size_t)c];
     cell.pos.push_back({b.rect.y1, b.rect.x1});
@@ -1073,6 +1092,30 @@ inline bool refineWirelessColumnsByOcr(const cv::Mat& bgr, const std::vector<Ocr
   const int before = wired_detail::textCharCount(outer.grid);
   const int after = wired_detail::textCharCount(res.grid);
   if (after < (int)(before * 0.95)) return false;
+  // Require a genuine column recovery: splitting crammed columns must actually increase
+  // non-empty cell count across multiple rows, and must not produce interleaved/disjoint
+  // adjacent columns (where one column holds headers and the neighbor holds data).
+  int beforeNonEmpty = 0, afterNonEmpty = 0, rowsWithMoreCells = 0;
+  for (int r = 0; r < R; ++r) {
+    int bRow = 0, aRow = 0;
+    for (const auto& s : outer.grid[(size_t)r]) if (!s.empty()) ++bRow;
+    for (const auto& s : res.grid[(size_t)r]) if (!s.empty()) ++aRow;
+    beforeNonEmpty += bRow;
+    afterNonEmpty += aRow;
+    if (aRow > bRow) ++rowsWithMoreCells;
+  }
+  if (afterNonEmpty <= beforeNonEmpty || rowsWithMoreCells < 2) return false;
+  for (int c = 0; c + 1 < K; ++c) {
+    int cntL = 0, cntR = 0, cntBoth = 0;
+    for (int r = 0; r < R; ++r) {
+      const bool l = !res.grid[(size_t)r][(size_t)c].empty();
+      const bool ri = !res.grid[(size_t)r][(size_t)c + 1].empty();
+      if (l) ++cntL;
+      if (ri) ++cntR;
+      if (l && ri) ++cntBoth;
+    }
+    if (cntL > 0 && cntR > 0 && cntBoth == 0) return false;
+  }
   *out = std::move(res);
   return true;
 }
@@ -3207,6 +3250,67 @@ TableResult Recognizer::Impl::assembleTableResult(const cv::Mat& bgr,
               *matchedOcrCount = std::max(*matchedOcrCount, geoNonEmpty);
             }
           }
+        }
+      }
+    }
+  }
+
+  // Wireless SLANet direct-box recovery: on borderless tables RT-DETR cell detection
+  // sometimes misses empty columns or merges stacked rows, causing mapAndGetMax to shift
+  // rows upward (leaving trailing blank rows) or drop a column's text. Comparing against
+  // direct SLANet_plus token-box matching (pure geometry, <1 ms, no extra inference)
+  // recovers those rows/cells whenever it strictly improves coverage without losing text.
+  if (tableCls == "wireless_table" && !structRes.structure.empty() &&
+      !structRes.bboxFloat.empty() && !ocrBoxes.empty()) {
+    const std::vector<mineru::OcrItem> ocrItems =
+        mineru::buildOcrItems(ocrBoxes, imgH, imgW);
+    const mineru::PaddleTableOutput slaOut = mineru::runPaddleTableMatch(
+        structRes.structure, structRes.bboxFloat, ocrItems, /*filterOcrResult=*/true);
+    if (!slaOut.predHtml.empty()) {
+      TableResult slaDirect = mineru::buildTableResultFromHtml(
+          slaOut.predHtml, slaOut.logicPoints, slaOut.cellBboxes, tableCls);
+      auto measureGrid = [](const std::vector<std::vector<std::string>>& g,
+                            int* nonEmptyRows, int* nonEmptyCells, int* chars) {
+        int nr = 0, nc = 0, ch = 0;
+        for (const auto& row : g) {
+          bool rowHas = false;
+          for (const auto& cell : row) {
+            if (!cell.empty()) {
+              ++nc;
+              ch += (int)cell.size();
+              rowHas = true;
+            }
+          }
+          if (rowHas) ++nr;
+        }
+        *nonEmptyRows = nr;
+        *nonEmptyCells = nc;
+        *chars = ch;
+      };
+      int curNR = 0, curNC = 0, curCh = 0;
+      int slaNR = 0, slaNC = 0, slaCh = 0;
+      measureGrid(result.grid, &curNR, &curNC, &curCh);
+      measureGrid(slaDirect.grid, &slaNR, &slaNC, &slaCh);
+      const bool keepsText = slaCh >= (int)(curCh * 0.98);
+      const bool moreRows = slaNR > curNR;
+      const bool moreText = slaCh >= curCh + 4 && slaNR >= curNR;
+      const bool moreCells = slaNR >= curNR && slaNC >= curNC + 2;
+      if (!slaDirect.grid.empty() && keepsText && (moreRows || moreText || moreCells)) {
+        result = std::move(slaDirect);
+        if (matchedOcrCount) {
+          int totalOcrChars = 0, nonEmptyOcr = 0;
+          for (const auto& ob : ocrBoxes) {
+            if (!ob.text.empty()) {
+              ++nonEmptyOcr;
+              totalOcrChars += (int)ob.text.size();
+            }
+          }
+          const int estMatched =
+              totalOcrChars > 0
+                  ? (int)std::lround((double)nonEmptyOcr *
+                                     std::min(1.0, (double)slaCh / (double)totalOcrChars))
+                  : slaNC;
+          *matchedOcrCount = std::max(*matchedOcrCount, estMatched);
         }
       }
     }
