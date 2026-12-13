@@ -941,7 +941,7 @@ inline void populateAndBuildHtml(
         minC = std::min(minC, regions[i].c0);
         maxC = std::max(maxC, regions[i].c0);
       }
-      if (hits.size() >= 3 && maxC - minC >= 2) {
+      if (hits.size() >= 2 && maxC - minC >= 1) {
         for (size_t i : hits) {
           if (members[i].empty()) needCrop[i] = 1;
         }
@@ -980,17 +980,26 @@ inline void populateAndBuildHtml(
     for (const auto& cand : cands) {
       int recoveredCells = 0;
       int recoveredChars = 0;
+      int croppedCells = 0;
+      int croppedChars = 0;
       for (size_t i : cand.hitRegions) {
         if (!members[i].empty()) {
           ++recoveredCells;
           for (int b : members[i]) recoveredChars += countNonSpace(ocrBoxes[(size_t)b].text);
         } else if (!cropText[i].empty()) {
           ++recoveredCells;
-          recoveredChars += countNonSpace(cropText[i]);
+          ++croppedCells;
+          const int cc = countNonSpace(cropText[i]);
+          recoveredChars += cc;
+          croppedChars += cc;
         }
       }
       const int origChars = countNonSpace(ocrBoxes[cand.boxIdx].text);
-      if (recoveredCells >= 3 && recoveredChars * 4 >= origChars * 3) {
+      const bool ok2 = (cand.hitRegions.size() == 2)
+                           ? (croppedCells >= 2 && croppedChars * 4 >= origChars * 3)
+                           : (croppedCells >= 1 && recoveredCells >= 3 &&
+                              recoveredChars * 4 >= origChars * 3);
+      if (ok2) {
         claimed[cand.boxIdx] = 1;
         ++reRecMatchedBoxes;
       } else {

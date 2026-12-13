@@ -8,6 +8,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,10 +30,12 @@ struct PreprocessOptions {
   bool boostFadedInk = false;
   bool sharpenBlurry = false;
   bool stripWindowChrome = false;
+  bool dewarpPerspective = false;
+  bool cropTableRoi = false;
   bool any() const {
     return cropMargins || invertDarkMode || deskew || removeWatermark ||
            removeRedStamp || normalizeScan || denoiseSpeckle || boostFadedInk ||
-           sharpenBlurry || stripWindowChrome;
+           sharpenBlurry || stripWindowChrome || dewarpPerspective || cropTableRoi;
   }
 };
 
@@ -54,6 +57,8 @@ struct PreprocessDetectionResult {
   bool hasFadedInk = false;
   bool hasBlur = false;
   bool hasWindowChrome = false;
+  bool hasPerspectiveSkew = false;
+  bool hasTableRoiClutter = false;
   int inkFloorP02 = 0;
   double sharpnessRatio = 1.0;
   std::string modeKey;
@@ -72,6 +77,8 @@ struct PreprocessInfo {
   bool fadedInkBoosted = false;
   bool blurSharpened = false;
   bool windowChromeStripped = false;
+  bool perspectiveDewarped = false;
+  bool tableRoiCropped = false;
   double deskewAngleDeg = 0.0;
   int cropX = 0;
   int cropY = 0;
@@ -302,6 +309,172 @@ inline cv::Mat maybeRemoveWatermark(const cv::Mat& bgr, PreprocessInfo* info) {
 // Estimates small rotation angles (-15..+15 deg) from long straight segments using
 // probabilistic Hough transform on a downscaled copy. Rotates only when >= 4 segments
 // strongly agree on an angle >= 0.6 degrees.
+// Detects a genuinely perspective-warped (non-rectangular convex quadrilateral) outer
+// table or document frame. Returns ordered corners {TL, TR, BR, BL} in original image
+// coordinates only when opposite edges exhibit clear perspective convergence or taper,
+// ensuring clean axis-aligned screenshots never trigger a homography warp.
+inline bool probePerspectiveQuad(const cv::Mat& bgr, std::array<cv::Point2f, 4>* outQuad) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 160 || w < 160) return false;
+
+  const int maxDim = std::max(h, w);
+  const double scale = maxDim > 800 ? (800.0 / (double)maxDim) : 1.0;
+  cv::Mat scaled;
+  if (scale < 1.0) {
+    cv::resize(bgr, scaled,
+               cv::Size(std::max(1, (int)std::lround(w * scale)),
+                        std::max(1, (int)std::lround(h * scale))),
+               0, 0, cv::INTER_AREA);
+  } else {
+    scaled = bgr;
+  }
+  const int sh = scaled.rows, sw = scaled.cols;
+  const double imgArea = (double)sh * (double)sw;
+
+  cv::Mat gray, blurred;
+  cv::cvtColor(scaled, gray, cv::COLOR_BGR2GRAY);
+  cv::GaussianBlur(gray, blurred, cv::Size(5, 5), 0);
+
+  auto tryMask = [&](const cv::Mat& binMask) -> bool {
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(binMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    if (contours.empty()) return false;
+    std::sort(contours.begin(), contours.end(),
+              [](const std::vector<cv::Point>& a, const std::vector<cv::Point>& b) {
+                return cv::contourArea(a) > cv::contourArea(b);
+              });
+    const size_t limit = std::min<size_t>(5, contours.size());
+    for (size_t i = 0; i < limit; ++i) {
+      const double area = cv::contourArea(contours[i]);
+      if (area < imgArea * 0.22 || area > imgArea * 0.96) continue;
+      const double peri = cv::arcLength(contours[i], true);
+      if (peri < 100.0) continue;
+      std::vector<cv::Point> approx;
+      cv::approxPolyDP(contours[i], approx, 0.02 * peri, true);
+      if (approx.size() != 4 || !cv::isContourConvex(approx)) continue;
+
+      // Order corners: TL (min x+y), BR (max x+y), TR (min y-x), BL (max y-x).
+      std::array<cv::Point2f, 4> q;
+      int idxTL = 0, idxBR = 0, idxTR = 0, idxBL = 0;
+      int minSum = approx[0].x + approx[0].y, maxSum = minSum;
+      int minDiff = approx[0].y - approx[0].x, maxDiff = minDiff;
+      for (int k = 1; k < 4; ++k) {
+        const int s = approx[k].x + approx[k].y;
+        const int d = approx[k].y - approx[k].x;
+        if (s < minSum) { minSum = s; idxTL = k; }
+        if (s > maxSum) { maxSum = s; idxBR = k; }
+        if (d < minDiff) { minDiff = d; idxTR = k; }
+        if (d > maxDiff) { maxDiff = d; idxBL = k; }
+      }
+      if (idxTL == idxTR || idxTL == idxBL || idxTL == idxBR ||
+          idxTR == idxBL || idxTR == idxBR || idxBL == idxBR)
+        continue;
+      q[0] = approx[idxTL];
+      q[1] = approx[idxTR];
+      q[2] = approx[idxBR];
+      q[3] = approx[idxBL];
+
+      auto dist = [](const cv::Point2f& a, const cv::Point2f& b) {
+        return std::hypot((double)(b.x - a.x), (double)(b.y - a.y));
+      };
+      const double topL = dist(q[0], q[1]);
+      const double botL = dist(q[3], q[2]);
+      const double leftL = dist(q[0], q[3]);
+      const double rightL = dist(q[1], q[2]);
+      if (std::min(topL, botL) < sw * 0.20 || std::min(leftL, rightL) < sh * 0.20) continue;
+
+      const double horizRatio = std::min(topL, botL) / std::max(topL, botL);
+      const double vertRatio = std::min(leftL, rightL) / std::max(leftL, rightL);
+      if (horizRatio < 0.65 || vertRatio < 0.65) continue;
+
+      // Verify all 4 interior angles are plausible (60..120 deg).
+      auto cornerAngleDeg = [](const cv::Point2f& prev, const cv::Point2f& cur,
+                               const cv::Point2f& next) {
+        const double ux = prev.x - cur.x, uy = prev.y - cur.y;
+        const double vx = next.x - cur.x, vy = next.y - cur.y;
+        const double den = std::hypot(ux, uy) * std::hypot(vx, vy);
+        if (den < 1e-6) return 0.0;
+        const double c = std::clamp((ux * vx + uy * vy) / den, -1.0, 1.0);
+        return std::acos(c) * (180.0 / CV_PI);
+      };
+      bool anglesOk = true;
+      for (int k = 0; k < 4; ++k) {
+        const double ang = cornerAngleDeg(q[(k + 3) % 4], q[k], q[(k + 1) % 4]);
+        if (ang < 60.0 || ang > 120.0) {
+          anglesOk = false;
+          break;
+        }
+      }
+      if (!anglesOk) continue;
+
+      // Require genuine perspective convergence or trapezoidal taper (not a clean rectangle).
+      const double topAng = std::atan2(q[1].y - q[0].y, q[1].x - q[0].x) * (180.0 / CV_PI);
+      const double botAng = std::atan2(q[2].y - q[3].y, q[2].x - q[3].x) * (180.0 / CV_PI);
+      const double leftAng = std::atan2(q[3].y - q[0].y, q[3].x - q[0].x) * (180.0 / CV_PI);
+      const double rightAng = std::atan2(q[2].y - q[1].y, q[2].x - q[1].x) * (180.0 / CV_PI);
+      const double hDiff = std::fabs(topAng - botAng);
+      const double vDiff = std::fabs(leftAng - rightAng);
+      const bool hasTaper = (horizRatio <= 0.96 || vertRatio <= 0.96);
+      const bool hasConvergence = (hDiff >= 2.0 || vDiff >= 2.0);
+      if (!hasTaper && !hasConvergence) continue;
+
+      if (outQuad) {
+        const float invS = (float)(1.0 / scale);
+        for (int k = 0; k < 4; ++k) {
+          (*outQuad)[k] = cv::Point2f(std::clamp(q[k].x * invS, 0.0f, (float)(w - 1)),
+                                      std::clamp(q[k].y * invS, 0.0f, (float)(h - 1)));
+        }
+      }
+      return true;
+    }
+    return false;
+  };
+
+  // Pass 1: Canny edges + morphological closing to connect outer table/page frame.
+  cv::Mat edges, closed;
+  cv::Canny(blurred, edges, 40, 120, 3);
+  cv::morphologyEx(edges, closed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+  if (tryMask(closed)) return true;
+
+  // Pass 2: Adaptive threshold fallback for low-contrast / shadowed phone photos.
+  cv::Mat adapt;
+  cv::adaptiveThreshold(blurred, adapt, 255, cv::ADAPTIVE_THRESH_GAUSSIAN_C,
+                        cv::THRESH_BINARY_INV, 25, 10);
+  cv::morphologyEx(adapt, closed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
+  return tryMask(closed);
+}
+
+inline cv::Mat maybeDewarpPerspective(const cv::Mat& bgr, PreprocessInfo* info) {
+  std::array<cv::Point2f, 4> src;
+  if (!probePerspectiveQuad(bgr, &src)) return bgr;
+
+  auto dist = [](const cv::Point2f& a, const cv::Point2f& b) {
+    return std::hypot((double)(b.x - a.x), (double)(b.y - a.y));
+  };
+  const int rawW = (int)std::lround(std::max(dist(src[0], src[1]), dist(src[3], src[2])));
+  const int rawH = (int)std::lround(std::max(dist(src[0], src[3]), dist(src[1], src[2])));
+  const int maxOut = std::max(bgr.cols, bgr.rows) * 2;
+  if (rawW < 64 || rawH < 64 || rawW > maxOut || rawH > maxOut) return bgr;
+
+  const int pad = 8;
+  const int outW = rawW + 2 * pad;
+  const int outH = rawH + 2 * pad;
+  cv::Point2f srcPts[4] = {src[0], src[1], src[2], src[3]};
+  cv::Point2f dstPts[4] = {
+      cv::Point2f((float)pad, (float)pad),
+      cv::Point2f((float)(pad + rawW - 1), (float)pad),
+      cv::Point2f((float)(pad + rawW - 1), (float)(pad + rawH - 1)),
+      cv::Point2f((float)pad, (float)(pad + rawH - 1)),
+  };
+  cv::Mat H = cv::getPerspectiveTransform(srcPts, dstPts);
+  cv::Mat warped;
+  cv::warpPerspective(bgr, warped, H, cv::Size(outW, outH), cv::INTER_CUBIC, cv::BORDER_REPLICATE);
+  if (info) info->perspectiveDewarped = true;
+  return warped;
+}
+
 inline cv::Mat maybeDeskew(const cv::Mat& bgr, PreprocessInfo* info) {
   const int h = bgr.rows, w = bgr.cols;
   if (h < 80 || w < 80) return bgr;
@@ -1520,6 +1693,150 @@ inline cv::Mat maybeStripWindowChrome(const cv::Mat& bgr, PreprocessInfo* info) 
   return bgr(cv::Rect(0, cutY, bgr.cols, bgr.rows - cutY)).clone();
 }
 
+// Locates a closed, bordered table ROI inside a larger cluttered capture (e.g. light/dark
+// browser windows, sidebars, chat UI, or page screenshots with surrounding prose).
+// Strictly gated: requires >= 3 horizontal and >= 3 vertical grid rules forming a single
+// closed outer border (>= 75% perimeter rule coverage) occupying 25%..86% of the image so
+// full-bleed tables and multi-table pages are never clipped.
+inline bool detectBorderedTableRoi(const cv::Mat& bgr, cv::Rect* outRoi) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 220 || w < 240) return false;
+
+  const int maxDim = std::max(h, w);
+  const double scale = maxDim > 800 ? (800.0 / (double)maxDim) : 1.0;
+  cv::Mat scaled;
+  if (scale < 1.0) {
+    cv::resize(bgr, scaled,
+               cv::Size(std::max(1, (int)std::lround(w * scale)),
+                        std::max(1, (int)std::lround(h * scale))),
+               0, 0, cv::INTER_AREA);
+  } else {
+    scaled = bgr;
+  }
+  const int sh = scaled.rows, sw = scaled.cols;
+  cv::Mat gray, inv;
+  cv::cvtColor(scaled, gray, cv::COLOR_BGR2GRAY);
+  cv::adaptiveThreshold(gray, inv, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                        cv::THRESH_BINARY_INV, 15, 8);
+
+  const int hLen = std::max(28, sw / 6);
+  const int vLen = std::max(28, sh / 6);
+  cv::Mat hMask, vMask, gridMask;
+  cv::morphologyEx(inv, hMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hLen, 1)));
+  cv::morphologyEx(inv, vMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vLen)));
+  cv::bitwise_or(hMask, vMask, gridMask);
+  cv::dilate(gridMask, gridMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+
+  cv::Mat labels, stats, centroids;
+  const int n = cv::connectedComponentsWithStats(gridMask, labels, stats, centroids, 8, CV_32S);
+  if (n <= 1) return false;
+
+  const double imgArea = (double)sh * (double)sw;
+  int bestIdx = -1;
+  double bestArea = 0.0;
+  int secondGridTables = 0;
+  for (int i = 1; i < n; ++i) {
+    const int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+    const int by = stats.at<int>(i, cv::CC_STAT_TOP);
+    const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+    const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+    const double rectArea = (double)bw * (double)bh;
+    if (rectArea < imgArea * 0.12) continue;
+    // Count distinct horizontal & vertical rule bands inside this component.
+    cv::Rect r(bx, by, bw, bh);
+    int hBands = 0, vBands = 0;
+    bool inBand = false;
+    for (int y = by; y < by + bh; ++y) {
+      const int nz = cv::countNonZero(hMask(cv::Rect(bx, y, bw, 1)));
+      if (nz >= bw * 0.45) {
+        if (!inBand) { ++hBands; inBand = true; }
+      } else {
+        inBand = false;
+      }
+    }
+    inBand = false;
+    for (int x = bx; x < bx + bw; ++x) {
+      const int nz = cv::countNonZero(vMask(cv::Rect(x, by, 1, bh)));
+      if (nz >= bh * 0.45) {
+        if (!inBand) { ++vBands; inBand = true; }
+      } else {
+        inBand = false;
+      }
+    }
+    if (hBands >= 3 && vBands >= 3) {
+      if (rectArea > bestArea) {
+        if (bestIdx >= 0) ++secondGridTables;
+        bestArea = rectArea;
+        bestIdx = i;
+      } else {
+        ++secondGridTables;
+      }
+    }
+  }
+  // Do not crop if multiple distinct bordered tables exist (multi-table page).
+  if (bestIdx < 0 || secondGridTables > 0) return false;
+  if (bestArea < imgArea * 0.25 || bestArea > imgArea * 0.86) return false;
+
+  const int bx = stats.at<int>(bestIdx, cv::CC_STAT_LEFT);
+  const int by = stats.at<int>(bestIdx, cv::CC_STAT_TOP);
+  const int bw = stats.at<int>(bestIdx, cv::CC_STAT_WIDTH);
+  const int bh = stats.at<int>(bestIdx, cv::CC_STAT_HEIGHT);
+
+  // Verify closed outer border on all 4 sides (>= 75% rule coverage within a 3-px strip).
+  auto stripCov = [&](const cv::Mat& m, int x0, int y0, int rw, int rh, bool horizontal) {
+    const cv::Rect rc(std::clamp(x0, 0, sw - 1), std::clamp(y0, 0, sh - 1),
+                      std::max(1, std::min(rw, sw - std::clamp(x0, 0, sw - 1))),
+                      std::max(1, std::min(rh, sh - std::clamp(y0, 0, sh - 1))));
+    cv::Mat sub = m(rc);
+    int covered = 0;
+    if (horizontal) {
+      for (int x = 0; x < sub.cols; ++x) {
+        for (int y = 0; y < sub.rows; ++y) {
+          if (sub.at<uchar>(y, x)) { ++covered; break; }
+        }
+      }
+      return sub.cols > 0 ? (double)covered / (double)sub.cols : 0.0;
+    } else {
+      for (int y = 0; y < sub.rows; ++y) {
+        for (int x = 0; x < sub.cols; ++x) {
+          if (sub.at<uchar>(y, x)) { ++covered; break; }
+        }
+      }
+      return sub.rows > 0 ? (double)covered / (double)sub.rows : 0.0;
+    }
+  };
+  if (stripCov(hMask, bx, by - 1, bw, 4, true) < 0.75 ||
+      stripCov(hMask, bx, by + bh - 3, bw, 4, true) < 0.75 ||
+      stripCov(vMask, bx - 1, by, 4, bh, false) < 0.75 ||
+      stripCov(vMask, bx + bw - 3, by, 4, bh, false) < 0.75) {
+    return false;
+  }
+
+  const int pad = 12;
+  const int ox0 = std::max(0, (int)std::floor(bx / scale) - pad);
+  const int oy0 = std::max(0, (int)std::floor(by / scale) - pad);
+  const int ox1 = std::min(w, (int)std::ceil((bx + bw) / scale) + pad);
+  const int oy1 = std::min(h, (int)std::ceil((by + bh) / scale) + pad);
+  const double savedArea = 1.0 - (double)(ox1 - ox0) * (double)(oy1 - oy0) / ((double)w * (double)h);
+  if (savedArea < 0.12 || ox1 - ox0 < 100 || oy1 - oy0 < 80) return false;
+
+  if (outRoi) *outRoi = cv::Rect(ox0, oy0, ox1 - ox0, oy1 - oy0);
+  return true;
+}
+
+inline cv::Mat maybeCropBorderedTableRoi(const cv::Mat& bgr, PreprocessInfo* info) {
+  cv::Rect roi;
+  if (!detectBorderedTableRoi(bgr, &roi)) return bgr;
+  if (info) {
+    info->tableRoiCropped = true;
+    info->cropX += roi.x;
+    info->cropY += roi.y;
+  }
+  return bgr(roi).clone();
+}
+
 // Measures isolated salt-and-pepper / photocopy impulse noise fraction.
 // Clean digital screenshots yield ~0.0; noisy photocopies yield >= 0.0012.
 inline double probeSpeckleNoiseRatio(const cv::Mat& gray) {
@@ -1725,10 +2042,10 @@ inline PreprocessDetectionResult resolvePresetPreprocess(PreprocessMode mode,
       break;
     case PreprocessMode::ScanPhoto:
       res.preprocessOpt = {!isPdfPage, false, !isPdfPage, false, false, !isPdfPage,
-                           !isPdfPage, !isPdfPage, !isPdfPage, false};
+                           !isPdfPage, !isPdfPage, !isPdfPage, false, !isPdfPage, false};
       res.enableRefineLowConf = true;
       res.enableColorRules = false;
-      res.reasonZh = "扫描/拍照增强：去留白 + 倾斜校正 + 阴影匀光 + 低质去噪锐化 + 低置信度精识";
+      res.reasonZh = "扫描/拍照增强：去留白 + 透视/倾斜校正 + 阴影匀光 + 低质去噪锐化 + 低置信度精识";
       break;
     case PreprocessMode::Interference:
       res.preprocessOpt = {!isPdfPage, false, false, true, true, false};
@@ -1868,6 +2185,8 @@ inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
 
   if (!isPdfPage && !res.hasDarkBackground) {
     res.hasWindowChrome = preprocess_detail::detectTopWindowChromeHeight(bgr) > 0;
+    res.hasTableRoiClutter = preprocess_detail::detectBorderedTableRoi(bgr, nullptr);
+    res.hasPerspectiveSkew = preprocess_detail::probePerspectiveQuad(bgr, nullptr);
     const double speckleRatio = preprocess_detail::probeSpeckleNoiseRatio(gray);
     res.hasSpeckleNoise = (speckleRatio >= 0.0012 && speckleRatio <= 0.08);
     int p02 = 0, p90 = 255;
@@ -1878,8 +2197,10 @@ inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
   }
 
   res.preprocessOpt.stripWindowChrome = res.hasWindowChrome;
+  res.preprocessOpt.cropTableRoi = res.hasTableRoiClutter;
   res.preprocessOpt.cropMargins = res.hasWideMargins || res.hasWindowChrome;
   res.preprocessOpt.invertDarkMode = res.hasDarkBackground;
+  res.preprocessOpt.dewarpPerspective = res.hasPerspectiveSkew;
   res.preprocessOpt.deskew = needDeskew;
   res.preprocessOpt.removeWatermark = res.hasWatermark;
   res.preprocessOpt.removeRedStamp = res.hasRedStamp;
@@ -1897,8 +2218,10 @@ inline PreprocessDetectionResult detectPreprocessMode(const cv::Mat& bgr,
     res.reasonZh += part;
   };
   if (res.hasWindowChrome) appendReason("去窗口工具栏");
+  if (res.hasTableRoiClutter) appendReason("表格区域裁切");
   if (res.hasWideMargins) appendReason("裁剪宽留白");
   if (res.hasDarkBackground) appendReason("深色反色");
+  if (res.hasPerspectiveSkew) appendReason("四点透视矫正");
   if (needDeskew) appendReason("倾斜校正(" + preprocess_detail::formatDeg1(absSkew) + "°)");
   if (res.hasWatermark) appendReason("去水印");
   if (res.hasRedStamp) appendReason("去红章");
@@ -1924,8 +2247,10 @@ inline cv::Mat preprocessTableImage(const cv::Mat& bgr, const PreprocessOptions&
   if (bgr.empty() || bgr.type() != CV_8UC3 || !opt.any()) return bgr;
   cv::Mat cur = bgr;
   if (opt.stripWindowChrome) cur = preprocess_detail::maybeStripWindowChrome(cur, info);
+  if (opt.cropTableRoi) cur = preprocess_detail::maybeCropBorderedTableRoi(cur, info);
   if (opt.cropMargins) cur = preprocess_detail::autoCropSolidMargins(cur, info);
   if (opt.invertDarkMode) cur = preprocess_detail::maybeInvertDarkMode(cur, info);
+  if (opt.dewarpPerspective) cur = preprocess_detail::maybeDewarpPerspective(cur, info);
   if (opt.deskew) cur = preprocess_detail::maybeDeskew(cur, info);
   if (opt.removeWatermark) cur = preprocess_detail::maybeRemoveWatermark(cur, info);
   if (opt.removeRedStamp) cur = preprocess_detail::maybeRemoveRedStamp(cur, info);

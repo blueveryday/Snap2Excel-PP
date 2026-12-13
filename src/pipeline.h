@@ -241,6 +241,12 @@ class OcrPipeline {
         refine_(refine) {}
 
   void setRefine(bool refine) { refine_ = refine; }
+  void setHighAccRecDir(const std::string& dir) {
+    if (highAccRecDir_ != dir) {
+      highAccRecDir_ = dir;
+      highAccRec_.reset();
+    }
+  }
 
   // Preloads the recognition model (and its predictor clones) so parallel OCR/table
   // branches do not stall `load_rec` behind `load_cell` on Paddle's global createMutex.
@@ -520,6 +526,55 @@ class OcrPipeline {
           }
         }
       }
+
+      // Optional two-tier high-accuracy recognition escalation: when a stronger rec model
+      // (e.g. PP-OCRv6_medium_rec or PP-OCRv5_server_rec) is configured, re-recognize only
+      // crops still scoring below 0.90 so clean cells pay zero cost while difficult English
+      // numerals, small compressed text, or complex glyphs get server-grade accuracy.
+      if (!highAccRecDir_.empty() && highAccRecDir_ != recDir_ && total > 0) {
+        std::vector<int> escIdx;
+        for (int i = 0; i < (int)polys.size(); ++i) {
+          if (results[(size_t)i].text.empty() || results[(size_t)i].score >= 0.90) continue;
+          if (!crops[(size_t)i].empty()) escIdx.push_back(i);
+        }
+        if (!escIdx.empty()) {
+          // Prioritize lowest-confidence crops and cap at 64 to keep latency bounded.
+          std::sort(escIdx.begin(), escIdx.end(), [&](int a, int b) {
+            return results[(size_t)a].score < results[(size_t)b].score;
+          });
+          if (escIdx.size() > 64) escIdx.resize(64);
+          std::vector<cv::Mat> escCrops;
+          escCrops.reserve(escIdx.size());
+          for (int idx : escIdx) escCrops.push_back(crops[(size_t)idx]);
+          try {
+            if (!highAccRec_) {
+              StageTimer lt("load_high_acc_rec");
+              const int workers = recWorkers_ > 0 ? recWorkers_ : detectHardwareProfile().recWorkers;
+              EngineOptions opt = recOpt_;
+              opt.threads = 1;
+              highAccRec_ = std::make_unique<RecModel>(highAccRecDir_, opt);
+              highAccRec_->setWorkers(workers);
+            }
+            StageTimer hrt("run_high_acc_rec");
+            hrt.note("boxes=" + std::to_string(escCrops.size()));
+            std::vector<RecModel::Result> upgraded = highAccRec_->recognizeMany(escCrops, cancel);
+            if (upgraded.size() == escIdx.size()) {
+              for (size_t k = 0; k < escIdx.size(); ++k) {
+                const int idx = escIdx[k];
+                if (!upgraded[k].text.empty() &&
+                    upgraded[k].score > results[(size_t)idx].score + 0.015) {
+                  results[(size_t)idx] = std::move(upgraded[k]);
+                }
+              }
+            }
+          } catch (...) {
+            // Non-fatal: keep primary rec results if high-acc model cannot load.
+            highAccRec_.reset();
+            highAccRecDir_.clear();
+          }
+          if (!reuseModels_) highAccRec_.reset();
+        }
+      }
     }
     if (!reuseModels_) rec_.reset();
 
@@ -643,6 +698,8 @@ class OcrPipeline {
   bool refine_ = false;
   std::unique_ptr<DetModel> det_;
   std::unique_ptr<RecModel> rec_;
+  std::string highAccRecDir_;
+  std::unique_ptr<RecModel> highAccRec_;
 };
 
 // ---------------------------------------------------------------------------

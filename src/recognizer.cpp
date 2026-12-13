@@ -1411,7 +1411,9 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
         for (auto& tt : textTables) {
           TableResult r;
           r.grid = std::move(tt.grid);
+          r.spans = std::move(tt.spans);
           r.colPx = std::move(tt.colPx);
+          r.rowPx = std::move(tt.rowPx);
           r.sheetName = textTables.size() == 1 ? "Sheet1" : ("Sheet" + std::to_string(out.size() + 1));
           r.pageStart = tt.pageStart;
           r.pageEnd = tt.pageEnd;
@@ -2136,6 +2138,20 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
                                             hwProfile.detHighResLimit, effRefine);
       else
         ocr->setRefine(effRefine);
+      std::string effHighAccRec = dirs.highAccRec;
+      if (effHighAccRec.empty() && effRefine && dirs.enhance.mode != PreprocessMode::Manual &&
+          !dirs.modelsRoot.empty()) {
+        auto hasYml = [](const std::string& d) {
+          const std::string p = d + "/inference.yml";
+          const DWORD attr = GetFileAttributesW(widenUtf8(p).c_str());
+          return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        };
+        const std::string med = dirs.modelsRoot + "/PP-OCRv6_medium_rec";
+        const std::string srv = dirs.modelsRoot + "/PP-OCRv5_server_rec";
+        if (hasYml(med)) effHighAccRec = med;
+        else if (hasYml(srv)) effHighAccRec = srv;
+      }
+      ocr->setHighAccRecDir(effHighAccRec);
       int lastReportedPct = -1;
       auto onRecProgress = [&](int done, int total) {
         const int pct = total > 0 ? (22 + (32 * done) / total) : 54;
@@ -2459,8 +2475,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       }
     }
 
-    // Ultra-wide tables: rebuild from full-resolution rules and re-recognize each cell crop
-    // at native resolution (whole-image OCR merges adjacent narrow cells into one box).
+    // Dense/wide wired tables: rebuild from full-resolution rules and re-recognize each cell
+    // crop at native resolution when whole-image OCR merges adjacent narrow cells into one box.
     if (!improved && result.tableCls == "wired_table" && outerCols >= 5 && bgr.cols > 1600) {
       const bool rowsPlausible =
           outerRows < 2 || ocrRows <= outerRows + std::max(2, outerRows / 4);

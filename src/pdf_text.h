@@ -10,15 +10,19 @@
 #include <string>
 #include <vector>
 
+#include "xlsx.h"
+
 namespace tr {
 
-// One reconstructed, clean transaction table (header row + data rows, repeated
+// One reconstructed, clean electronic-PDF table (header row + data rows, repeated
 // page headers / page footers / watermarks already removed across pages).
 struct PdfTextTable {
   std::vector<std::vector<std::string>> grid;
-  std::vector<double> colPx;  // column widths (page points) for XLSX layout
-  int pageStart = 0;          // 1-based first source page
-  int pageEnd = 0;            // 1-based last source page
+  std::vector<std::vector<CellSpan>> spans;  // optional merge metadata (empty = no merges)
+  std::vector<double> colPx;                 // column widths (page points) for XLSX layout
+  std::vector<double> rowPx;                 // optional row heights (page points)
+  int pageStart = 0;                         // 1-based first source page
+  int pageEnd = 0;                           // 1-based last source page
 };
 
 // Attempts to build clean tables from the PDF text layer. `pageRange` uses the

@@ -315,6 +315,7 @@ struct ModelDirs {
   std::string structure;   // SLANet family
   std::string det;         // PP-OCRv6_*_det
   std::string rec;         // PP-OCRv6_*_rec
+  std::string highAccRec;  // optional high-accuracy rec model for low-conf escalation (e.g. PP-OCRv6_medium_rec)
   std::string tableCls;    // PP-LCNet_x1_0_table_cls
   std::string wiredCell;   // RT-DETR-L_wired_table_cell_det
   std::string wirelessCell;  // RT-DETR-L_wireless_table_cell_det

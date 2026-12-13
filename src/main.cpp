@@ -50,6 +50,8 @@ struct Args {
   std::string preprocessMode;   // auto | clean | dark | scan | photo | watermark | color | manual
   std::string gridSensitivity;  // auto | standard | adaptive | high (default auto)
   std::string algorithm;        // self | mineru | standard | advanced (default mineru)
+  std::string recTier;          // fast | accurate | hybrid (default fast)
+  std::string highAccRec;       // optional explicit high-acc rec model dir for low-conf escalation
   std::string ocrDevice;        // auto | gpu | cpu (default auto)
   int ocrGpuId = 0;             // CUDA device index for Paddle Inference (default 0)
   std::string vlmDevice;        // auto | gpu | cpu (default auto)
@@ -85,6 +87,8 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--no-auto-orient") a.enhance.autoOrient = false;
     else if (s == "--grid-sensitivity" && i + 1 < argc) a.gridSensitivity = argv[++i];
     else if (s == "--algorithm" && i + 1 < argc) a.algorithm = argv[++i];
+    else if (s == "--rec-tier" && i + 1 < argc) a.recTier = argv[++i];
+    else if (s == "--high-acc-rec" && i + 1 < argc) a.highAccRec = tr::fromActiveCodePage(argv[++i]);
     else if (s == "--mineru") a.algorithm = "mineru";
     else if (s == "--mineru-standard") a.algorithm = "mineru-standard";
     else if (s == "--mineru-advanced") a.algorithm = "mineru-advanced";
@@ -334,6 +338,23 @@ int main(int argc, char** argv) {
     dirs.tableCls = joinPath(args.models, "PP-LCNet_x1_0_table_cls");
     dirs.wiredCell = joinPath(args.models, "RT-DETR-L_wired_table_cell_det");
     dirs.wirelessCell = joinPath(args.models, "RT-DETR-L_wireless_table_cell_det");
+    auto hasModelYml = [](const std::string& dir) {
+      const DWORD attr = GetFileAttributesW(tr::widenUtf8(joinPath(dir, "inference.yml")).c_str());
+      return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+    if (!args.highAccRec.empty()) {
+      dirs.highAccRec = args.highAccRec;
+    } else if (args.recTier == "accurate") {
+      const std::string med = joinPath(args.models, "PP-OCRv6_medium_rec");
+      const std::string srv = joinPath(args.models, "PP-OCRv5_server_rec");
+      if (hasModelYml(med)) dirs.rec = med;
+      else if (hasModelYml(srv)) dirs.rec = srv;
+    } else if (args.recTier == "hybrid") {
+      const std::string med = joinPath(args.models, "PP-OCRv6_medium_rec");
+      const std::string srv = joinPath(args.models, "PP-OCRv5_server_rec");
+      if (hasModelYml(med)) dirs.highAccRec = med;
+      else if (hasModelYml(srv)) dirs.highAccRec = srv;
+    }
   }
 
   if (!args.cloud.empty()) {
