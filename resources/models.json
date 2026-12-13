@@ -242,6 +242,7 @@
             "size": 531066496,
             "sha256": "3f3523429c880d675c0330cb3de78240452bc40a961d037e24f91ab8488f03e7",
             "urls": [
+              "https://www.modelscope.cn/api/v1/models/x5005x/MinerU2.5-Pro-2605-1.2B-GGUF/repo?Revision=master&FilePath=MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
               "https://www.modelscope.cn/api/v1/models/jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF/repo?Revision=master&FilePath=MinerU2.5-Pro-2605-1.2B-Q8_0.gguf"
             ]
           },
@@ -251,6 +252,7 @@
             "size": 709409600,
             "sha256": "b6c08ab50352677f7396af45ee60682f353f55488e26911d8154bfc37514d3f8",
             "urls": [
+              "https://www.modelscope.cn/api/v1/models/x5005x/MinerU2.5-Pro-2605-1.2B-GGUF/repo?Revision=master&FilePath=mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
               "https://www.modelscope.cn/api/v1/models/jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF/repo?Revision=master&FilePath=mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
               "https://hf-mirror.com/mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B.mmproj-Q8_0.gguf",
               "https://huggingface.co/mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B.mmproj-Q8_0.gguf"
