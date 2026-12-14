@@ -241,6 +241,7 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
   struct CheckboxCand {
     int x = 0, y = 0, bw = 0, bh = 0;
     int kind = 0;  // 0 = □, 1 = ■, 2 = ☑
+    int label = 0;
   };
   std::vector<CheckboxCand> cands;
   for (int i = 1; i < nComp; ++i) {
@@ -286,6 +287,29 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
     }
     if (chromaCnt == 0 || chromaSum / chromaCnt > 60.0) continue;
 
+    // Reject inner radicals enclosed/overlapped by a larger ink component (e.g. '口' inside
+    // '可'/'同'/'司'/'向'/'回'/'国'/'园'). Real standalone □/■/☑ have no larger ink CC
+    // overlapping their bounding box (☑'s inner tick is strictly smaller than the frame).
+    bool enclosedByLargerCc = false;
+    const int nbY0 = std::max(0, y - 5), nbY1 = std::min(h, y + bh + 5);
+    const int nbX0 = std::max(0, x - 5), nbX1 = std::min(w, x + bw + 5);
+    for (int ry = nbY0; ry < nbY1 && !enclosedByLargerCc; ++ry) {
+      const int* lp = labels.ptr<int>(ry);
+      for (int rx = nbX0; rx < nbX1; ++rx) {
+        const int j = lp[rx];
+        if (j == 0 || j == i) continue;
+        const int jx = stats.at<int>(j, cv::CC_STAT_LEFT);
+        const int jy = stats.at<int>(j, cv::CC_STAT_TOP);
+        const int jw = stats.at<int>(j, cv::CC_STAT_WIDTH);
+        const int jh = stats.at<int>(j, cv::CC_STAT_HEIGHT);
+        if ((jw > bw || jh > bh) && jx < x + bw && jx + jw > x && jy < y + bh && jy + jh > y) {
+          enclosedByLargerCc = true;
+          break;
+        }
+      }
+    }
+    if (enclosedByLargerCc) continue;
+
     if (fill >= 0.80) {
       const int q = std::max(2, std::min(bw, bh) / 4);
       if (bw <= 2 * q || bh <= 2 * q) continue;
@@ -295,7 +319,7 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
       const double c3 = meanPatch(0, bh - q, q, bh);
       const double c4 = meanPatch(bw - q, bh - q, bw, bh);
       if (core >= 0.90 && std::min({c1, c2, c3, c4}) >= 0.75) {
-        cands.push_back({x, y, bw, bh, 1});
+        cands.push_back({x, y, bw, bh, 1, i});
       }
     } else if (fill >= 0.15 && fill <= 0.62) {
       const int t = std::max(2, std::min(bw, bh) / 4);
@@ -318,9 +342,9 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
         }
         const double innerDark = totIn > 0 ? (double)darkIn / (double)totIn : 0.0;
         if (innerDark <= 0.05) {
-          cands.push_back({x, y, bw, bh, 0});
+          cands.push_back({x, y, bw, bh, 0, i});
         } else if (innerDark >= 0.08 && innerDark <= 0.72) {
-          cands.push_back({x, y, bw, bh, 2});
+          cands.push_back({x, y, bw, bh, 2, i});
         }
       }
     }
@@ -385,6 +409,23 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
       const double cCy = c.y + 0.5 * c.bh;
       if (std::fabs(cCy - boxCy) > std::max(8.0, boxH * 0.42)) continue;
 
+      // Reject top/bottom CJK '口' radicals (e.g. '只'/'名'/'台'/'合'/'古'/'员') that have
+      // other ink strokes directly above or below them within the same text line's height.
+      int aboveBelowInk = 0;
+      const int vx0 = std::max(0, c.x), vx1 = std::min(w, c.x + c.bw);
+      for (int ry = std::max(0, by0); ry < std::min(h, c.y) && aboveBelowInk < 3; ++ry) {
+        const int* lp = labels.ptr<int>(ry);
+        for (int rx = vx0; rx < vx1; ++rx) {
+          if (lp[rx] != 0 && lp[rx] != c.label) ++aboveBelowInk;
+        }
+      }
+      for (int ry = std::max(0, c.y + c.bh); ry < std::min(h, by1) && aboveBelowInk < 3; ++ry) {
+        const int* lp = labels.ptr<int>(ry);
+        for (int rx = vx0; rx < vx1; ++rx) {
+          if (lp[rx] != 0 && lp[rx] != c.label) ++aboveBelowInk;
+        }
+      }
+      if (aboveBelowInk >= 3) continue;
       const int cRight = c.x + c.bw;
       const int gap = bx0 - cRight;
       // Allow either immediately to the left of bx0, or sitting at the leftmost glyph
@@ -3178,7 +3219,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       TableResult wirelessRebuilt;
       if (reconstructWirelessTableFromOcr(bgr, ocrBoxes, outerRows, matchedOcr, outerChars,
                                           &wirelessRebuilt, outerCols, outerNonEmptyCells,
-                                          droppedFullRow, useCrushedGutter)) {
+                                          droppedFullRow, useCrushedGutter, lazyRecBatch)) {
 
         // Guard against the wireless rebuild splitting a multi-line cell into one row per
         // visual text line: `ocrRows` (distinct OCR text lines) over-counts real rows when

@@ -1352,13 +1352,12 @@ inline bool reconstructWiredTableFromGridLines(
 // Rebuilds a wireless or three-line table (academic/financial reports without vertical
 // rules) from OCR box whitespace gutters and horizontal rules when SLANet_plus severely
 // under-counts rows or loses text. Pure geometry/CV; zero extra model inference.
-inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
-                                            const std::vector<OcrBox>& ocrBoxes,
-                                            int outerRows, int outerMatchedOcrCount,
-                                            int outerChars, TableResult* out,
-                                            int outerCols = 0, int outerNonEmptyCells = 0,
-                                            bool allowSingleRowDrop = false,
-                                            bool colsCrushedMode = false) {
+inline bool reconstructWirelessTableFromOcr(
+    const cv::Mat& bgr, const std::vector<OcrBox>& ocrBoxes, int outerRows,
+    int outerMatchedOcrCount, int outerChars, TableResult* out, int outerCols = 0,
+    int outerNonEmptyCells = 0, bool allowSingleRowDrop = false, bool colsCrushedMode = false,
+    const std::function<std::vector<std::string>(const std::vector<cv::Mat>&)>& recBatch =
+        nullptr) {
   if (bgr.empty() || ocrBoxes.size() < 6) return false;
 
   // Filter valid non-empty boxes.
@@ -1510,8 +1509,7 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
       }
     }
   }
-  const int C = (int)mergedBands.size();
-  if (C < 2 || C > 30) return false;
+  int C = (int)mergedBands.size();
   if (C < 2 || C > 30) return false;
 
   // Convert column bands into C+1 split coordinates at gutter midpoints.
@@ -1536,6 +1534,174 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
   // severely dropped text or crushed many cells together.
   if (outerCols >= 3 && C < outerCols && !recoversText && !recoversCrushedCols) return false;
 
+  // Sub-column splitting for tightly spaced wireless columns: when DBNet merges two
+  // closely-spaced columns on data rows (e.g. a narrow index column next to an ID/phone
+  // column) while keeping them as separate OCR boxes on at least one header/metadata row,
+  // detect the aligned interior ink whitespace gutter per row and re-recognize each half.
+  std::vector<OcrBox> workBoxes;
+  const std::vector<OcrBox>* boxPtr = &ocrBoxes;
+  if (recBatch && bgr.type() == CV_8UC3) {
+    struct RowSplitCand {
+      int row = 0;
+      int boxIdx = 0;
+      int gapMid = 0;
+    };
+    const double tblW = (double)(xs[(size_t)C] - xs[0]);
+    const int minInkGap = std::max(5, (int)std::lround(medH * 0.30));
+    const int alignTol = std::max(8, (int)std::lround(medH));
+    cv::Mat gray;
+    std::vector<int> newSplits;
+    std::vector<RowSplitCand> acceptedSplits;
+
+    for (int c = 0; c < C; ++c) {
+      std::vector<std::pair<double, double>> multiPairs;
+      std::vector<std::pair<int, int>> singleRows;
+      for (int r = 0; r < R; ++r) {
+        if (rows[(size_t)r].size() == 1) {
+          const OcrBox& ob = ocrBoxes[(size_t)rows[(size_t)r][0]];
+          if ((ob.rect.x2 - ob.rect.x1) > tblW * 0.45) continue;
+        }
+        std::vector<int> inCol;
+        for (int idx : rows[(size_t)r]) {
+          const OcrBox& ob = ocrBoxes[(size_t)idx];
+          const double cx = (ob.rect.x1 + ob.rect.x2) * 0.5;
+          const int col = std::clamp(
+              (int)(std::upper_bound(xs.begin(), xs.end(), (int)cx) - xs.begin()) - 1, 0, C - 1);
+          if (col == c) inCol.push_back(idx);
+        }
+        if (inCol.size() >= 2) {
+          std::stable_sort(inCol.begin(), inCol.end(), [&](int a, int b) {
+            return ocrBoxes[(size_t)a].rect.x1 < ocrBoxes[(size_t)b].rect.x1;
+          });
+          for (size_t k = 0; k + 1 < inCol.size(); ++k) {
+            const OcrBox& lb = ocrBoxes[(size_t)inCol[k]];
+            const OcrBox& rb = ocrBoxes[(size_t)inCol[k + 1]];
+            if (lb.rect.x2 <= rb.rect.x1 + 2.0) {
+              multiPairs.push_back(
+                  {(lb.rect.x1 + lb.rect.x2) * 0.5, (rb.rect.x1 + rb.rect.x2) * 0.5});
+            }
+          }
+        } else if (inCol.size() == 1) {
+          singleRows.push_back({r, inCol[0]});
+        }
+      }
+      if (multiPairs.empty() || singleRows.size() < 3) continue;
+      if (gray.empty()) cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+
+      std::vector<RowSplitCand> rowSplits;
+      for (const auto& sr : singleRows) {
+        const OcrBox& ob = ocrBoxes[(size_t)sr.second];
+        if (ob.rect.x2 - ob.rect.x1 < medH * 2.0) continue;
+        const int bx1 = std::clamp((int)std::floor(ob.rect.x1), 0, W - 1);
+        const int bx2 = std::clamp((int)std::ceil(ob.rect.x2), bx1 + 1, W);
+        const int by1 = std::clamp((int)std::floor(ob.rect.y1) + 1, 0, bgr.rows - 1);
+        const int by2 = std::clamp((int)std::ceil(ob.rect.y2) - 1, by1 + 1, bgr.rows);
+        const int roiW = bx2 - bx1;
+        if (roiW < minInkGap + 6) continue;
+
+        std::vector<int> colInk((size_t)roiW, 0);
+        for (int y = by1; y < by2; ++y) {
+          const uchar* gp = gray.ptr<uchar>(y) + bx1;
+          for (int x = 0; x < roiW; ++x) {
+            if (gp[x] < 200) ++colInk[(size_t)x];
+          }
+        }
+        std::vector<int> prefInk((size_t)roiW + 1, 0);
+        for (int x = 0; x < roiW; ++x)
+          prefInk[(size_t)x + 1] = prefInk[(size_t)x] + (colInk[(size_t)x] >= 2 ? 1 : 0);
+        const int totalInkCols = prefInk[(size_t)roiW];
+        if (totalInkCols < 6) continue;
+
+        int bestGapW = 0;
+        int bestGapMid = -1;
+        int gapStart = -1;
+        for (int x = 0; x < roiW; ++x) {
+          if (colInk[(size_t)x] < 2) {
+            if (gapStart < 0) gapStart = x;
+          } else {
+            if (gapStart >= 0) {
+              const int leftInk = prefInk[(size_t)gapStart];
+              const int rightInk = totalInkCols - prefInk[(size_t)x];
+              const int gapW = x - gapStart;
+              if (leftInk >= 2 && rightInk >= 4 && gapW >= minInkGap && gapW > bestGapW) {
+                bestGapW = gapW;
+                bestGapMid = bx1 + (gapStart + x) / 2;
+              }
+              gapStart = -1;
+            }
+          }
+        }
+        if (bestGapMid >= 0) rowSplits.push_back({sr.first, sr.second, bestGapMid});
+      }
+      if (rowSplits.size() < 3) continue;
+
+      std::vector<double> mids;
+      mids.reserve(rowSplits.size());
+      for (const auto& s : rowSplits) mids.push_back((double)s.gapMid);
+      const int medSplitX = (int)std::lround(wired_detail::medianOr(mids, 0.0));
+      if (medSplitX <= xs[(size_t)c] + 6 || medSplitX >= xs[(size_t)c + 1] - 6) continue;
+
+      int aligned = 0;
+      for (const auto& s : rowSplits) {
+        if (std::abs(s.gapMid - medSplitX) <= alignTol) ++aligned;
+      }
+      if (aligned * 4 < (int)rowSplits.size() * 3) continue;
+
+      bool multiConsistent = false;
+      for (const auto& mp : multiPairs) {
+        if (mp.first < (double)medSplitX && (double)medSplitX < mp.second) {
+          multiConsistent = true;
+          break;
+        }
+      }
+      if (!multiConsistent) continue;
+
+      newSplits.push_back(medSplitX);
+      for (const auto& s : rowSplits) {
+        if (std::abs(s.gapMid - medSplitX) <= alignTol) acceptedSplits.push_back(s);
+      }
+    }
+
+    if (!newSplits.empty() && !acceptedSplits.empty()) {
+      for (int sx : newSplits) xs.push_back(sx);
+      std::sort(xs.begin(), xs.end());
+      C = (int)xs.size() - 1;
+
+      std::vector<cv::Mat> crops;
+      crops.reserve(acceptedSplits.size() * 2);
+      for (const auto& s : acceptedSplits) {
+        const OcrBox& ob = ocrBoxes[(size_t)s.boxIdx];
+        const int y1 = std::clamp((int)std::floor(ob.rect.y1) - 2, 0, bgr.rows - 1);
+        const int y2 = std::clamp((int)std::ceil(ob.rect.y2) + 2, y1 + 1, bgr.rows);
+        const int lx1 = std::clamp((int)std::floor(ob.rect.x1) - 2, 0, bgr.cols - 1);
+        const int lx2 = std::clamp(s.gapMid + 1, lx1 + 1, bgr.cols);
+        const int rx1 = std::clamp(s.gapMid - 1, 0, bgr.cols - 1);
+        const int rx2 = std::clamp((int)std::ceil(ob.rect.x2) + 2, rx1 + 1, bgr.cols);
+        crops.push_back(bgr(cv::Rect(lx1, y1, lx2 - lx1, y2 - y1)).clone());
+        crops.push_back(bgr(cv::Rect(rx1, y1, rx2 - rx1, y2 - y1)).clone());
+      }
+      const std::vector<std::string> texts = recBatch(crops);
+      if (texts.size() == crops.size()) {
+        workBoxes = ocrBoxes;
+        for (size_t k = 0; k < acceptedSplits.size(); ++k) {
+          const std::string& ltxt = texts[2 * k];
+          const std::string& rtxt = texts[2 * k + 1];
+          if (ltxt.empty() || rtxt.empty()) continue;
+          const auto& s = acceptedSplits[k];
+          OcrBox rightBox = workBoxes[(size_t)s.boxIdx];
+          workBoxes[(size_t)s.boxIdx].rect.x2 = (double)(s.gapMid - 1);
+          workBoxes[(size_t)s.boxIdx].text = ltxt;
+          rightBox.rect.x1 = (double)(s.gapMid + 1);
+          rightBox.text = rtxt;
+          const int newIdx = (int)workBoxes.size();
+          workBoxes.push_back(std::move(rightBox));
+          rows[(size_t)s.row].push_back(newIdx);
+        }
+        boxPtr = &workBoxes;
+      }
+    }
+  }
+
   TableResult res;
   res.tableCls = "wireless_table";
   res.grid.assign((size_t)R, std::vector<std::string>((size_t)C));
@@ -1549,11 +1715,11 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
   for (int r = 0; r < R; ++r) {
     double minY = 1e18, maxY = -1e18;
     std::stable_sort(rows[(size_t)r].begin(), rows[(size_t)r].end(), [&](int a, int b) {
-      return ocrBoxes[(size_t)a].rect.x1 < ocrBoxes[(size_t)b].rect.x1;
+      return (*boxPtr)[(size_t)a].rect.x1 < (*boxPtr)[(size_t)b].rect.x1;
     });
     for (int idx : rows[(size_t)r]) {
-      minY = std::min(minY, ocrBoxes[(size_t)idx].rect.y1);
-      maxY = std::max(maxY, ocrBoxes[(size_t)idx].rect.y2);
+      minY = std::min(minY, (*boxPtr)[(size_t)idx].rect.y1);
+      maxY = std::max(maxY, (*boxPtr)[(size_t)idx].rect.y2);
     }
     rowMinY[(size_t)r] = minY;
     rowMaxY[(size_t)r] = maxY;
@@ -1561,7 +1727,7 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
 
     // Single wide title row spanning across multiple columns -> colspan=C.
     if (rows[(size_t)r].size() == 1) {
-      const OcrBox& ob = ocrBoxes[(size_t)rows[(size_t)r][0]];
+      const OcrBox& ob = (*boxPtr)[(size_t)rows[(size_t)r][0]];
       const double boxW = ob.rect.x2 - ob.rect.x1;
       const double tblW = (double)(xs[(size_t)C] - xs[0]);
       if (boxW > tblW * 0.45 && C >= 2) {
@@ -1576,7 +1742,7 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
     }
 
     for (int idx : rows[(size_t)r]) {
-      const OcrBox& ob = ocrBoxes[(size_t)idx];
+      const OcrBox& ob = (*boxPtr)[(size_t)idx];
       const double cx = (ob.rect.x1 + ob.rect.x2) * 0.5;
       int col = (int)(std::upper_bound(xs.begin(), xs.end(), (int)cx) - xs.begin()) - 1;
       col = std::clamp(col, 0, C - 1);
