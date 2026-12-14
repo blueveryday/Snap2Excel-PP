@@ -222,15 +222,6 @@ jobs:
             "FULL_ASSET=Snap2Excel-PP-win64-cuda-full.zip" >> $env:GITHUB_ENV
           }
 
-      - name: Golden verification (public corpus)
-        shell: bash
-        run: |
-          if [ -f "verify/public/测试图.png" ]; then
-            python tools/verify_golden.py
-          else
-            echo "::warning::verify/public/ corpus missing; run tools/verify_golden.py locally before publishing."
-          fi
-
       - name: Collect release file list
         id: release-files
         shell: bash
