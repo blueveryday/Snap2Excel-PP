@@ -528,12 +528,12 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
       needsPaddle && ((paddleDev == PaddleDevice::Gpu) ||
                       (paddleDev == PaddleDevice::Auto && paddleGpuAvailable(gpuId)));
   if (useGpuRuntime) {
-    // Under OpenVINO Intel GPU, det runs on CPU while cell runs on GPU, so keep parallel
-    // branches enabled for true CPU+iGPU overlap; rec still uses a single batched GPU session.
+    // Under OpenVINO Intel GPU, det runs on CPU while cell runs on GPU, and rec stays on
+    // multi-worker ORT CPU, so keep full CPU+iGPU concurrency (parallel branches + recWorkers).
     if (!useOvIntelGpu) {
       impl_->hwProfile.allowParallelBranches = false;
+      impl_->hwProfile.recWorkers = 1;
     }
-    impl_->hwProfile.recWorkers = 1;
   } else if (const char* envW = std::getenv("SNAP2EXCEL_REC_WORKERS"); envW && *envW) {
     const int parsed = std::atoi(envW);
     if (parsed >= 1) impl_->hwProfile.recWorkers = parsed;

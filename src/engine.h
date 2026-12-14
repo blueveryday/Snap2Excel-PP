@@ -567,9 +567,11 @@ class Engine {
       // Intel iGPU / Arc via OpenVINO GPU plugin + disk kernel cache (avoids DirectML's
       // slow DX12 shader recompilation on Intel drivers). Route each model to its fastest
       // lossless backend so CPU and Intel GPU run heterogeneously without stalling:
-      //   - RT-DETR cell_det (static 640x640): OpenVINO GPU FP32 (lossless, faster than CPU)
-      //   - PP-OCR rec (width-bucketed batch=16): OpenVINO GPU FP16 (cached per width bucket)
+      //   - RT-DETR cell_det (static 640x640): OpenVINO GPU FP32 (lossless, ~9x faster warm load,
+      //     faster infer, single static cache entry, runs in true CPU+iGPU parallel with det)
       //   - PP-OCR det (dynamic HxW): OpenVINO CPU FP32 (faster & runs parallel with GPU cell)
+      //   - PP-OCR rec (dynamic width): ORT CPU multi-worker (avoids per-width GPU kernel
+      //     recompilation stalls and preserves exact Golden character parity)
       //   - SLANet (Loop-17) / table_cls (1.8ms): ORT CPU
       const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos;
       const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos;
@@ -583,17 +585,12 @@ class Engine {
           usingGpu_ = true;
           return;
         }
-      } else if (isRec) {
-        if (tryBuildOpenVino(true, "f16")) {
-          usingGpu_ = true;
-          return;
-        }
       } else if (isDet) {
         if (tryBuildOpenVino(false, "f32")) {
           usingGpu_ = false;
           return;
         }
-      } else if (!isSlaNet && !isCls) {
+      } else if (!isRec && !isSlaNet && !isCls) {
         if (tryBuildOpenVino(true, "f32")) {
           usingGpu_ = true;
           return;
