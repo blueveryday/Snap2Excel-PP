@@ -116,10 +116,15 @@
 
 ## 自动化与脚本化调用
 
-发布包自带的 `Snap2Excel-PP.exe` 即为双模程序，可直接用于批处理与自动化脚本（识别完成后自动导出并退出）：
+发布包自带的 `Snap2Excel-PP.exe` 即为双模程序，可直接用于批处理与自动化脚本（识别完成后自动导出并退出），默认继承 GUI 保存的 `settings.json` 设置，也支持 `--styled` / `--no-styled` 与 `--config <json>` 覆盖：
 
 ```bat
+rem 默认继承 GUI 设置（含导出样式、图像增强、PDF 与算法选项）
 Snap2Excel-PP.exe --models models --image table.png --run 1 --export result.xlsx
+
+rem 显式开启样式导出，或指定独立配置文件（兼容 settings.json 格式）
+Snap2Excel-PP.exe --models models --image table.png --run 1 --styled --export result.xlsx
+Snap2Excel-PP.exe --models models --config profile.json --image table.png --run 1 --export result.xlsx
 ```
 
 如需大批量清单处理或完整命令行参数，可从源码构建独立的 `Snap2Excel-PP-cli.exe`，详见 [使用指南与命令行参数](guides/usage.md)。

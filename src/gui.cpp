@@ -464,16 +464,22 @@ std::mutex& settingsFileMutex() {
 
 std::wstring settingsFilePath() { return tr::exeDir() + L"\\" + kSettingsFileName; }
 
-nlohmann::json readSettingsJsonLocked() {
+nlohmann::json readJsonObjectFile(const std::wstring& path, bool* ok = nullptr) {
+  if (ok) *ok = false;
   std::string raw;
-  if (!tr::readFileBytes(settingsFilePath(), raw) || raw.empty()) return nlohmann::json::object();
+  if (!tr::readFileBytes(path, raw) || raw.empty()) return nlohmann::json::object();
   if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
       (unsigned char)raw[2] == 0xBF) {
     raw.erase(0, 3);
   }
   auto j = nlohmann::json::parse(raw, nullptr, /*allow_exceptions=*/false);
   if (j.is_discarded() || !j.is_object()) return nlohmann::json::object();
+  if (ok) *ok = true;
   return j;
+}
+
+nlohmann::json readSettingsJsonLocked() {
+  return readJsonObjectFile(settingsFilePath());
 }
 
 bool writeSettingsJsonLocked(const nlohmann::json& j) {
@@ -9934,9 +9940,11 @@ bool isGlobalHotkeyActive() {
   return !g->shortcuts[kScGlobalClipboard].empty() && g->hotkeyRegistered;
 }
 
-// All shortcuts and preferences are stored in portable settings.json beside the exe.
+// All shortcuts and preferences are stored in portable settings.json beside the exe
+// (or an explicit JSON file passed via --config).
 // Missing values fall back to kShortcutMeta defaults; empty (vk == 0) means disabled.
-void loadHotkeySettings() {
+// Returns false only when an explicit configPath could not be read or parsed.
+bool loadHotkeySettings(const std::wstring& configPath = L"") {
   g->autoCopyTsv = false;
   g->autoCopyTsvBackground = false;
   g->autoRecognize = false;
@@ -9953,7 +9961,11 @@ void loadHotkeySettings() {
     g->shortcuts[i] = {kShortcutMeta[i].defaultMods, kShortcutMeta[i].defaultVk};
   }
   nlohmann::json j;
-  {
+  bool loadedOk = true;
+  if (!configPath.empty()) {
+    j = readJsonObjectFile(configPath, &loadedOk);
+    if (!loadedOk) return false;
+  } else {
     std::lock_guard<std::mutex> lock(settingsFileMutex());
     j = readSettingsJsonLocked();
   }
@@ -9974,11 +9986,17 @@ void loadHotkeySettings() {
       }
     }
   }
-  const auto itCfg = j.find("settings");
-  if (itCfg == j.end() || !itCfg->is_object()) return;
+  const nlohmann::json* cfgObj = nullptr;
+  if (const auto itCfg = j.find("settings"); itCfg != j.end() && itCfg->is_object()) {
+    cfgObj = &(*itCfg);
+  } else if (!configPath.empty() && j.is_object()) {
+    // Allow flat JSON objects in --config files (without a wrapping "settings" key).
+    cfgObj = &j;
+  }
+  if (!cfgObj) return loadedOk;
   auto readBool = [&](const char* name, bool& out) -> bool {
-    const auto it = itCfg->find(name);
-    if (it == itCfg->end()) return false;
+    const auto it = cfgObj->find(name);
+    if (it == cfgObj->end()) return false;
     if (it->is_boolean()) {
       out = it->get<bool>();
       return true;
@@ -9990,8 +10008,8 @@ void loadHotkeySettings() {
     return false;
   };
   auto readInt = [&](const char* name, int& out) -> bool {
-    const auto it = itCfg->find(name);
-    if (it == itCfg->end() || !it->is_number_integer()) return false;
+    const auto it = cfgObj->find(name);
+    if (it == cfgObj->end() || !it->is_number_integer()) return false;
     out = it->get<int>();
     return true;
   };
@@ -10054,6 +10072,7 @@ void loadHotkeySettings() {
   if (readInt("pdfDpi", v) && v >= 72 && v <= 400) g->pdfOpts.dpi = v;
   readBool("sidebarCollapsed", g->sidebarCollapsed);
   readBool("advancedExpanded", g->advancedExpanded);
+  return loadedOk;
 }
 
 void saveHotkeySettings() {
@@ -14270,7 +14289,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       if (!g->autoExportPath.empty()) {
         try {
-          writeAllTablesXlsx(g->autoExportPath, true);
+          writeAllTablesXlsx(g->autoExportPath, false);
           DestroyWindow(hwnd);
         } catch (const std::exception& e) {
           setInfoBar(InfoSeverity::Error, L"自动导出失败：" + utf8ToWide(e.what()));
@@ -14513,6 +14532,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 // ---------------------------------------------------------------------------
 // Command-Line Helpers
 // ---------------------------------------------------------------------------
+bool hasFlag(const wchar_t* cmdLine, const wchar_t* flag) {
+  if (!cmdLine || !flag || !*flag) return false;
+  const std::wstring line = cmdLine;
+  const size_t flagLen = wcslen(flag);
+  size_t pos = 0;
+  while ((pos = line.find(flag, pos)) != std::wstring::npos) {
+    const bool leftOk = (pos == 0 || line[pos - 1] == L' ' || line[pos - 1] == L'\t');
+    const size_t end = pos + flagLen;
+    const bool rightOk = (end == line.size() || line[end] == L' ' || line[end] == L'\t');
+    if (leftOk && rightOk) return true;
+    pos = end;
+  }
+  return false;
+}
+
 std::wstring argValue(const wchar_t* cmdLine, const wchar_t* flag) {
   std::wstring line = cmdLine ? cmdLine : L"";
   size_t pos = line.find(flag);
@@ -14601,7 +14635,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
       g->forceWarpRender = true;
     }
   }
-  loadHotkeySettings();  // persisted global-hotkey config (falls back to the defaults)
+  const std::wstring configArg = argValue(lpCmdLine, L"--config");
+  const bool customConfigLoaded = loadHotkeySettings(configArg);  // settings.json or --config
+  if (hasFlag(lpCmdLine, L"--styled")) {
+    g->xlsxSmartTypes = true;
+    g->xlsxVisualStyle = true;
+  } else if (hasFlag(lpCmdLine, L"--no-styled")) {
+    g->xlsxSmartTypes = false;
+    g->xlsxVisualStyle = false;
+  }
 
   // Effective config (downloaded copy next to the exe, else embedded). Must be loaded
   // before the window is created, since creation builds the combo controls from it.
@@ -14653,6 +14695,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   if (!configLoaded) {
     setInfoBar(InfoSeverity::Error,
                L"内置配置读取失败，模型选项可能不可用。请重新安装，或检查程序目录下的 config.json。");
+  } else if (!configArg.empty() && !customConfigLoaded) {
+    TR_LOG_WARN("gui", "failed to load --config file: %s", wideToUtf8(configArg).c_str());
+    setInfoBar(InfoSeverity::Warning,
+               L"无法读取 --config 指定的配置文件，已回退默认设置：" + configArg);
   }
 
   // Optional CLI automation: preload image/PDF, optionally run and export, then exit.

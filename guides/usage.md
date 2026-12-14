@@ -120,13 +120,21 @@ Snap2Excel-PP.exe --models models
 
 ### GUI 脚本化调用
 
-适用于自动化测试与批处理：
+适用于自动化测试与批处理，指定 `--export` 后程序将在识别完成并写出 `.xlsx` 文件后自动退出：
 
 ```bat
+rem 默认继承 GUI 的 settings.json 设置（含导出数值/样式、图像增强、PDF 与算法选项）
 Snap2Excel-PP.exe --models models --image table.png --run 1 --export result.xlsx
+
+rem 显式开启或关闭数值类型与表格样式（覆盖 settings.json）
+Snap2Excel-PP.exe --models models --image table.png --run 1 --styled --export result.xlsx
+Snap2Excel-PP.exe --models models --image table.png --run 1 --no-styled --export result.xlsx
+
+rem 加载外部 JSON 配置文件（可直接复制一份 GUI 生成的 settings.json，或使用扁平 JSON 对象）
+Snap2Excel-PP.exe --models models --config my_profile.json --image table.png --run 1 --export result.xlsx
 ```
 
-指定 `--export` 后，程序将在识别完成并写出 `.xlsx` 文件后自动退出。
+参数优先级：**命令行显式参数（如 `--styled` / `--no-styled` / `--algorithm` / `--pdf-*`）> `--config` 指定文件 > 程序目录 `settings.json` > 内置默认值**。推荐先在 GUI 中调好导出样式与增强选项，再直接脚本化调用，或把程序目录的 `settings.json` 复制一份作为不同业务场景的 `--config` 模板。
 
 ## 3. 使用命令行（CLI）
 
