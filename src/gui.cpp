@@ -1067,6 +1067,10 @@ struct AppState {
   bool panningPreview = false;
   POINT panStartPt{};
   float panStartX = 0.0f, panStartY = 0.0f;
+  D2D1_RECT_F previewVThumbRect{};
+  bool previewVThumbHot = false;
+  bool previewVThumbDown = false;
+  float previewVThumbDragOff = 0.0f;
 
   // Interactive Image Cleanup & Live Preview
   enum class EditTool {
@@ -2779,6 +2783,7 @@ void syncControlStates() {
   }
   const bool showSidebar = !g->sidebarCollapsed;
   const bool showAdv = showSidebar && g->advancedExpanded;
+  const bool fullStageEdit = hasImg && g->editBarOpen;
   const bool vlm = !tencent && algorithmUsesVlm();
   syncQuickModeFromUnderlying();
   setState(kCtrlComboQuickMode, !g->busy, showSidebar);
@@ -2803,7 +2808,7 @@ void syncControlStates() {
   setState(kCtrlTencentIdEdit, !g->busy, showAdv && tencent);
   setState(kCtrlTencentKeyEdit, !g->busy, showAdv && tencent);
   setState(kCtrlTencentSave, !g->busy, showAdv && tencent);
-  const bool multiTables = !g->busy && g->tables.size() > 1;
+  const bool multiTables = !g->busy && !fullStageEdit && g->tables.size() > 1;
   setState(kCtrlTablePrev, multiTables, multiTables);
   setState(kCtrlTableNext, multiTables, multiTables);
   const bool autoEnhanceOn = (g->enhance.mode == tr::PreprocessMode::Auto);
@@ -2853,10 +2858,12 @@ void syncControlStates() {
     ac->checked = g->autoCopyTsv;
   }
   setState(kCtrlResetModels, !g->busy, showAdv);
-  setState(kCtrlExportXlsx, !g->busy && hasGrid, !g->busy && hasGrid);
-  setState(kCtrlCopyTable, !g->busy && hasGrid, !g->busy && hasGrid);
-  setState(kCtrlSendToWps, !g->busy && hasGrid && !g->wpsWriting, !g->busy && hasGrid);
-  setState(kCtrlResultRunNow, !g->busy && hasImg, !g->busy && hasImg && !hasGrid);
+  setState(kCtrlExportXlsx, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
+  setState(kCtrlCopyTable, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
+  setState(kCtrlSendToWps, !g->busy && hasGrid && !g->wpsWriting && !fullStageEdit,
+           !g->busy && hasGrid && !fullStageEdit);
+  setState(kCtrlResultRunNow, !g->busy && hasImg && !fullStageEdit,
+           !g->busy && hasImg && !hasGrid && !fullStageEdit);
   if (Ctrl* rn = findCtrl(kCtrlResultRunNow)) {
     rn->label = L"开始识别" + shortcutSuffix(kScStartRec);
   }
@@ -2918,7 +2925,8 @@ void syncControlStates() {
   setState(kCtrlEditToggle, !g->busy && hasImg, hasImg);
   if (Ctrl* et = findCtrl(kCtrlEditToggle)) {
     et->checked = g->editBarOpen || hasEdits;
-    et->label = hasEdits ? L"清理●" : L"清理";
+    et->variant = g->editBarOpen ? BtnVariant::Accent : BtnVariant::Subtle;
+    et->label = g->editBarOpen ? L"完成编辑" : (hasEdits ? L"清理●" : L"清理");
   }
   setState(kCtrlEditModeSmart, !g->busy && showEditBar, showEditBar);
   setState(kCtrlEditModeErase, !g->busy && showEditBar, showEditBar);
@@ -2940,10 +2948,10 @@ void syncControlStates() {
            showEditBar);
   setState(kCtrlEditPdfAll, !g->busy && showEditBar && multiPdf, showEditBar && multiPdf);
   if (Ctrl* c = findCtrl(kCtrlEditPdfAll)) c->checked = g->imageCleanup.applyToAllPdfPages;
-  setState(kCtrlTableZoomOut, !g->busy && hasGrid, !g->busy && hasGrid);
-  setState(kCtrlTableZoomFit, !g->busy && hasGrid, !g->busy && hasGrid);
-  setState(kCtrlTableZoom100, !g->busy && hasGrid, !g->busy && hasGrid);
-  setState(kCtrlTableZoomIn, !g->busy && hasGrid, !g->busy && hasGrid);
+  setState(kCtrlTableZoomOut, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
+  setState(kCtrlTableZoomFit, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
+  setState(kCtrlTableZoom100, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
+  setState(kCtrlTableZoomIn, !g->busy && hasGrid && !fullStageEdit, !g->busy && hasGrid && !fullStageEdit);
   setState(kCtrlInfoClose, true, g->infoBar.visible());
   setState(kCtrlInfoCopy, true,
            g->infoBar.visible() && g->infoBar.severity == InfoSeverity::Error);
@@ -3228,13 +3236,15 @@ void layoutUI() {
   const float minRightW = 280.0f;
   const float cardHdrH = 42.0f;
 
-  float previewW = (rw - splitterW) * g->splitRatio;
-  previewW = std::clamp(previewW, minMidW, std::max(minMidW, rw - splitterW - minRightW));
-
   // Column 2 (Middle): Document / Image Preview Card
+  const bool hasImg = !g->imagePath.empty();
+  const bool fullStageEdit = hasImg && g->editBarOpen;
+  float previewW = fullStageEdit
+                       ? rw
+                       : std::clamp((rw - splitterW) * g->splitRatio, minMidW,
+                                    std::max(minMidW, rw - splitterW - minRightW));
   const float midL = rx;
   const float midR = rx + previewW;
-  const bool hasImg = !g->imagePath.empty();
   const bool hasPdf = hasImg && g->pdfPageCount > 0;
   const bool multiPdf = hasImg && g->pdfPageCount > 1;
   g->layout.previewCard = D2D1::RectF(midL, ry, midR, botY);
@@ -3555,17 +3565,24 @@ void layoutUI() {
   }
 
   // Vertical Splitter
-  g->layout.splitter = D2D1::RectF(midR, ry, midR + splitterW, botY);
+  if (fullStageEdit) {
+    g->layout.splitter = D2D1::RectF(0, 0, 0, 0);
+    g->layout.tableCard = D2D1::RectF(0, 0, 0, 0);
+    g->layout.tableHeader = D2D1::RectF(0, 0, 0, 0);
+    g->layout.tableBody = D2D1::RectF(0, 0, 0, 0);
+    g->layout.tableFooter = D2D1::RectF(0, 0, 0, 0);
+  } else {
+    g->layout.splitter = D2D1::RectF(midR, ry, midR + splitterW, botY);
 
-  // Column 3 (Right): Result DataGrid Card
-  const float rightL = midR + splitterW;
-  const float rightR = rx + rw;
-  const bool showResultFooter = !g->busy && !g->grid.empty();
-  const float footerH = showResultFooter ? 52.0f : 0.0f;
-  g->layout.tableCard = D2D1::RectF(rightL, ry, rightR, botY);
-  g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
-  g->layout.tableBody =
-      D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f - footerH);
+    // Column 3 (Right): Result DataGrid Card
+    const float rightL = midR + splitterW;
+    const float rightR = rx + rw;
+    const bool showResultFooter = !g->busy && !g->grid.empty();
+    const float footerH = showResultFooter ? 52.0f : 0.0f;
+    g->layout.tableCard = D2D1::RectF(rightL, ry, rightR, botY);
+    g->layout.tableHeader = D2D1::RectF(rightL, ry, rightR, ry + cardHdrH);
+    g->layout.tableBody =
+        D2D1::RectF(rightL + 1.0f, ry + cardHdrH, rightR - 1.0f, botY - 1.0f - footerH);
   if (showResultFooter) {
     g->layout.tableFooter = D2D1::RectF(rightL + 1.0f, botY - 1.0f - footerH, rightR - 1.0f, botY - 1.0f);
     const float fy1 = g->layout.tableFooter.top + 8.0f;
@@ -3640,6 +3657,7 @@ void layoutUI() {
         prev->rect = D2D1::RectF(tx - bw, midY - 13.0f, tx, midY + 13.0f);
       }
     }
+  }
   }
 
   layoutModals();
@@ -4708,6 +4726,7 @@ struct PdfPageRenderResult {
 };
 
 void clampPreviewPan();
+void resetPreviewViewForCurrentImage();
 
 void clearPdfPreviewCache() {
   for (auto& cp : g->pdfPageCache) release(cp.bmp);
@@ -4913,10 +4932,9 @@ void enterCropMode() {
     g->imageCleanup.cropY1 = 0.96f;
   }
   rebuildEditedPreviewBitmap();
-  g->previewFitMode = true;
-  g->previewPanX = g->previewPanY = 0.0f;
   syncControlStates();
   layoutUI();
+  resetPreviewViewForCurrentImage();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -4931,10 +4949,9 @@ void applyCropMode() {
   g->hasCropBackup = false;
   g->editTool = AppState::EditTool::SmartBrush;
   rebuildEditedPreviewBitmap();
-  g->previewFitMode = true;
-  g->previewPanX = g->previewPanY = 0.0f;
   syncControlStates();
   layoutUI();
+  resetPreviewViewForCurrentImage();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -4946,10 +4963,9 @@ void cancelCropMode() {
   g->editTool = AppState::EditTool::SmartBrush;
   g->previewCleanupCache.clear();
   rebuildEditedPreviewBitmap();
-  g->previewFitMode = true;
-  g->previewPanX = g->previewPanY = 0.0f;
   syncControlStates();
   layoutUI();
+  resetPreviewViewForCurrentImage();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -5006,14 +5022,13 @@ bool applyCachedPdfPage(int pageIndex) {
       g->previewCleanupCache.clear();
       g->imgPixelW = entry.pixelW;
       g->imgPixelH = entry.pixelH;
-      g->previewPanX = g->previewPanY = 0.0f;
       if (g->imageCleanup.applyToAllPdfPages && g->imageCleanup.isActive()) {
         rebuildEditedPreviewBitmap();
       } else {
         release(g->previewEditedBmp);
         release(g->previewOrigWorkBmp);
       }
-      clampPreviewPan();
+      resetPreviewViewForCurrentImage();
       return true;
     }
   }
@@ -5343,6 +5358,7 @@ void loadImageFromPath(const std::wstring& path, bool keepPdfPageRange) {
                L"已加载 PDF（共 1 页），点击「开始识别」即可提取表格。");
   }
   layoutUI();
+  resetPreviewViewForCurrentImage();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -5633,6 +5649,15 @@ bool exportXlsxDialog() {
 // ---------------------------------------------------------------------------
 void startRecognition() {
   if (g->busy || g->imagePath.empty()) return;
+  if (g->editBarOpen) {
+    if (g->editTool == AppState::EditTool::Crop) applyCropMode();
+    g->editBarOpen = false;
+    g->editTool = AppState::EditTool::Pan;
+    g->compareSplitMode = false;
+    g->editCompareHolding = false;
+    syncControlStates();
+    layoutUI();
+  }
   // A run is about to use the cached recognizer; cancel any pending idle release.
   KillTimer(g->hwnd, kModelIdleTimerId);
 
@@ -6122,6 +6147,26 @@ D2D1_RECT_F previewStageRect(const D2D1_RECT_F& canvas) {
   return D2D1::RectF(canvas.left, canvas.top, canvas.right, canvas.bottom - dockReserve);
 }
 
+bool isTallLongScreenshot(D2D1_SIZE_F sz, const D2D1_RECT_F& stage) {
+  if (sz.width <= 0.0f || sz.height <= 0.0f) return false;
+  const float pad = 14.0f;
+  const float availW = std::max(1.0f, (stage.right - stage.left) - 2.0f * pad);
+  const float availH = std::max(1.0f, (stage.bottom - stage.top) - 2.0f * pad);
+  const float fitW = availW / sz.width;
+  const float fitH = availH / sz.height;
+  return (sz.height > sz.width * 1.85f) && (fitH < fitW * 0.65f);
+}
+
+bool isUltraWideScreenshot(D2D1_SIZE_F sz, const D2D1_RECT_F& stage) {
+  if (sz.width <= 0.0f || sz.height <= 0.0f) return false;
+  const float pad = 14.0f;
+  const float availW = std::max(1.0f, (stage.right - stage.left) - 2.0f * pad);
+  const float availH = std::max(1.0f, (stage.bottom - stage.top) - 2.0f * pad);
+  const float fitW = availW / sz.width;
+  const float fitH = availH / sz.height;
+  return (sz.width > sz.height * 2.8f) && (fitW < fitH * 0.55f);
+}
+
 float computePreviewFitScale(const D2D1_RECT_F& canvas) {
   D2D1_SIZE_F sz = previewLogicalSize();
   if (sz.width <= 0.0f || sz.height <= 0.0f) return 1.0f;
@@ -6129,6 +6174,16 @@ float computePreviewFitScale(const D2D1_RECT_F& canvas) {
   const float pad = 14.0f;
   float availW = std::max(1.0f, (stage.right - stage.left) - 2.0f * pad);
   float availH = std::max(1.0f, (stage.bottom - stage.top) - 2.0f * pad);
+  // Super-long vertical screenshot: fit to width (leaving room for the vertical scrollbar) so
+  // text & table rows are immediately readable instead of shrinking into a thin strip.
+  if (isTallLongScreenshot(sz, stage)) {
+    const float sbAvailW = std::max(1.0f, availW - 14.0f);
+    return std::min(sbAvailW / sz.width, 1.0f);
+  }
+  // Ultra-wide horizontal screenshot: fit to height so rows stay readable, scrollable horizontally.
+  if (isUltraWideScreenshot(sz, stage)) {
+    return std::min(availH / sz.height, 1.0f);
+  }
   float rawFit = std::min(availW / sz.width, availH / sz.height);
   // Optimal initial display: fit large images completely; for small screenshots, avoid blurry
   // over-enlargement by keeping crisp 100% when already filling >=55% of either axis, or <=1.35x.
@@ -6218,15 +6273,40 @@ void clampPreviewPan() {
   if (dw <= stageW) {
     g->previewPanX = 0.0f;
   } else {
-    float maxPanX = (dw - stageW) * 0.5f + 24.0f;
+    float maxPanX = (dw - stageW) * 0.5f + 14.0f;
     g->previewPanX = std::clamp(g->previewPanX, -maxPanX, maxPanX);
   }
   if (dh <= stageH) {
     g->previewPanY = 0.0f;
   } else {
-    float maxPanY = (dh - stageH) * 0.5f + 36.0f;
+    float maxPanY = (dh - stageH) * 0.5f + 14.0f;
     g->previewPanY = std::clamp(g->previewPanY, -maxPanY, maxPanY);
   }
+}
+
+void resetPreviewViewForCurrentImage() {
+  g->previewFitMode = true;
+  g->previewZoom = 1.0f;
+  g->previewPanX = 0.0f;
+  g->previewPanY = 0.0f;
+  D2D1_SIZE_F sz = previewLogicalSize();
+  if (sz.width <= 0.0f || sz.height <= 0.0f) return;
+  const D2D1_RECT_F& canvas = g->layout.previewCanvas;
+  const D2D1_RECT_F stage = previewStageRect(canvas);
+  const float stageW = std::max(1.0f, stage.right - stage.left);
+  const float stageH = std::max(1.0f, stage.bottom - stage.top);
+  const float scale = computePreviewFitScale(canvas);
+  const float dw = sz.width * scale;
+  const float dh = sz.height * scale;
+  if (dh > stageH + 4.0f) {
+    // Anchor long vertical screenshots at the TOP so the header row is immediately visible.
+    g->previewPanY = (dh - stageH) * 0.5f + 12.0f;
+  }
+  if (dw > stageW + 4.0f) {
+    // Anchor ultra-wide screenshots at the LEFT edge.
+    g->previewPanX = (dw - stageW) * 0.5f + 12.0f;
+  }
+  clampPreviewPan();
 }
 
 void zoomPreviewAt(float targetScale, float anchorX, float anchorY) {
@@ -6379,6 +6459,7 @@ void paintPreviewCard() {
   }
 
   g->dc->PushAxisAlignedClip(canvas, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  g->previewVThumbRect = D2D1::RectF(0, 0, 0, 0);
   if (activeBmp) {
     // Subtle recessed viewer stage so light-background table screenshots stand out crisply.
     setBrush(g->dark ? rgba(12, 12, 14, 0.55f) : rgba(229, 234, 241, 0.55f));
@@ -6636,6 +6717,31 @@ void paintPreviewCard() {
                 g->dark ? rgba(30, 30, 34, 0.90f) : rgba(255, 255, 255, 0.94f));
       strokeRound(pill, ph * 0.5f, 1.0f, g->theme.cardStroke);
       drawText(loadTxt, g->fmtCaptionWrapCenter, pill, g->theme.textSecondary);
+    }
+
+    // Slim Fluent vertical scrollbar on the right edge of previewCanvas when image overflows vertically.
+    const D2D1_RECT_F sbStage = previewStageRect(canvas);
+    const float sbStageH = std::max(1.0f, sbStage.bottom - sbStage.top);
+    if (dh > sbStageH + 4.0f && (sbStage.bottom - sbStage.top) > 60.0f) {
+      const float trackTop = sbStage.top + 8.0f;
+      const float trackBot = sbStage.bottom - 8.0f;
+      const float trackH = std::max(24.0f, trackBot - trackTop);
+      const float maxPanY = (dh - sbStageH) * 0.5f + 14.0f;
+      const float t =
+          (maxPanY > 0.5f) ? std::clamp((maxPanY - g->previewPanY) / (2.0f * maxPanY), 0.0f, 1.0f)
+                           : 0.0f;
+      const float thumbH = std::clamp(trackH * (sbStageH / dh), 32.0f, trackH);
+      const float thumbTop = trackTop + t * (trackH - thumbH);
+      const float w = (g->previewVThumbHot || g->previewVThumbDown) ? 8.0f : 6.0f;
+      if (g->previewVThumbHot || g->previewVThumbDown) {
+        fillRound(D2D1::RectF(canvas.right - 12.0f, trackTop, canvas.right - 2.0f, trackBot),
+                  5.0f, g->dark ? rgba(255, 255, 255, 0.06f) : rgba(0, 0, 0, 0.04f));
+      }
+      g->previewVThumbRect =
+          D2D1::RectF(canvas.right - w - 3.0f, thumbTop, canvas.right - 3.0f, thumbTop + thumbH);
+      fillRound(g->previewVThumbRect, w * 0.5f,
+                (g->previewVThumbHot || g->previewVThumbDown) ? g->theme.scrollThumbHover
+                                                              : g->theme.scrollThumb);
     }
 
     // Floating translucent capsules anchored at the bottom-center of the preview stage.
@@ -8962,8 +9068,10 @@ void paint() {
   paintSidebarSurface();
   paintInfoBar();
   paintPreviewCard();
-  paintSplitter();
-  paintTableCard();
+  if (!(!g->imagePath.empty() && g->editBarOpen)) {
+    paintSplitter();
+    paintTableCard();
+  }
   paintControls();
   paintComboPopup();
   paintTooltip();
@@ -10738,6 +10846,7 @@ void onCommand(int id) {
         }
         syncControlStates();
         layoutUI();
+        if (g->previewFitMode) clampPreviewPan();
         InvalidateRect(g->hwnd, nullptr, FALSE);
       }
       break;
@@ -10796,10 +10905,9 @@ void onCommand(int id) {
       g->editCompareHolding = false;
       g->previewCleanupCache.clear();
       rebuildEditedPreviewBitmap();
-      g->previewFitMode = true;
-      g->previewPanX = g->previewPanY = 0.0f;
       syncControlStates();
       layoutUI();
+      resetPreviewViewForCurrentImage();
       InvalidateRect(g->hwnd, nullptr, FALSE);
       break;
     case kCtrlEditUndo:
@@ -10933,9 +11041,7 @@ void onCommand(int id) {
       break;
     }
     case kCtrlZoomFit:
-      g->previewFitMode = true;
-      g->previewZoom = 1.0f;
-      g->previewPanX = g->previewPanY = 0.0f;
+      resetPreviewViewForCurrentImage();
       break;
     case kCtrlPdfPrev:
       navigatePdfPage(g->pdfCurrentPage - 1);
@@ -11664,6 +11770,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
+      if (g->previewVThumbDown) {
+        const D2D1_RECT_F stage = previewStageRect(g->layout.previewCanvas);
+        const float stageH = std::max(1.0f, stage.bottom - stage.top);
+        const D2D1_RECT_F dst = previewImageDestRect();
+        const float dh = dst.bottom - dst.top;
+        if (dh > stageH + 4.0f) {
+          const float trackTop = stage.top + 8.0f;
+          const float trackBot = stage.bottom - 8.0f;
+          const float trackH = std::max(24.0f, trackBot - trackTop);
+          const float thumbH = std::clamp(trackH * (stageH / dh), 32.0f, trackH);
+          const float travel = std::max(1.0f, trackH - thumbH);
+          const float maxPanY = (dh - stageH) * 0.5f + 14.0f;
+          const float t = std::clamp((dp.y - g->previewVThumbDragOff - trackTop) / travel, 0.0f, 1.0f);
+          g->previewPanY = maxPanY - t * (2.0f * maxPanY);
+          clampPreviewPan();
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+
       if (g->editSliderDragging) {
         applyEditSliderAtX(dp.x);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -11879,10 +12005,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       bool hHot = ptInRect(D2D1::RectF(g->hThumbRect.left, g->hThumbRect.top - 3,
                                        g->hThumbRect.right, g->hThumbRect.bottom + 3),
                            dp.x, dp.y);
-      if (sbHot != g->sidebarThumbHot || vHot != g->vThumbHot || hHot != g->hThumbHot) {
+      bool pvHot = (g->previewVThumbRect.bottom > g->previewVThumbRect.top) &&
+                   ptInRect(D2D1::RectF(g->previewVThumbRect.left - 5.0f, g->previewVThumbRect.top - 2.0f,
+                                        g->previewVThumbRect.right + 4.0f, g->previewVThumbRect.bottom + 2.0f),
+                            dp.x, dp.y);
+      if (sbHot != g->sidebarThumbHot || vHot != g->vThumbHot || hHot != g->hThumbHot ||
+          pvHot != g->previewVThumbHot) {
         g->sidebarThumbHot = sbHot;
         g->vThumbHot = vHot;
         g->hThumbHot = hHot;
+        g->previewVThumbHot = pvHot;
         dirty = true;
       }
 
@@ -11933,7 +12065,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         dirty = true;
       }
       if (g->hotCaptionBtn != 0 || g->splitterHot || g->sidebarThumbHot || g->vThumbHot ||
-          g->hThumbHot || g->hoverRow >= 0 || g->hoverCol >= 0 || g->editSliderHot ||
+          g->hThumbHot || g->previewVThumbHot || g->hoverRow >= 0 || g->hoverCol >= 0 || g->editSliderHot ||
           g->comparePillHot || g->smartBannerApplyHot || g->smartBannerCloseHot ||
           g->previewHoverInImg) {
         g->hotCaptionBtn = 0;
@@ -11941,6 +12073,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->sidebarThumbHot = false;
         g->vThumbHot = false;
         g->hThumbHot = false;
+        g->previewVThumbHot = false;
         g->hoverRow = -1;
         g->hoverCol = -1;
         g->editSliderHot = false;
@@ -12153,6 +12286,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         if (g->previewBmp) {
+          if (g->previewVThumbRect.bottom > g->previewVThumbRect.top &&
+              ptInRect(D2D1::RectF(g->previewVThumbRect.left - 5.0f, g->previewVThumbRect.top - 2.0f,
+                                   g->previewVThumbRect.right + 4.0f, g->previewVThumbRect.bottom + 2.0f),
+                       dp.x, dp.y)) {
+            g->previewVThumbDown = true;
+            g->previewVThumbDragOff = dp.y - g->previewVThumbRect.top;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
           if (!g->busy && ptInRect(g->layout.previewComparePill, dp.x, dp.y)) {
             g->compareSplitMode = !g->compareSplitMode;
             g->editCompareHolding = false;
@@ -12521,7 +12663,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       int ctrl = g->activeCtrl;
       bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->sidebarThumbDown ||
-                        g->vThumbDown || g->hThumbDown || g->editingStroke || g->editingCrop ||
+                        g->vThumbDown || g->hThumbDown || g->previewVThumbDown ||
+                        g->editingStroke || g->editingCrop ||
                         g->editSliderDragging || g->compareSplitDragging || g->editCompareHolding;
       const bool finishedStroke = g->editingStroke;
       const bool finishedCrop = g->editingCrop;
@@ -12539,6 +12682,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->sidebarThumbDown = false;
       g->vThumbDown = false;
       g->hThumbDown = false;
+      g->previewVThumbDown = false;
       ReleaseCapture();
       if (finishedCompare && ctrl >= 0 && ctrl < (int)g->controls.size()) {
         g->controls[ctrl].down = false;
@@ -12619,6 +12763,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->sidebarThumbDown = false;
       g->vThumbDown = false;
       g->hThumbDown = false;
+      g->previewVThumbDown = false;
       for (Ctrl& c : g->controls) c.down = false;
       return 0;
 
@@ -12673,14 +12818,37 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       if (g->previewBmp && ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
-        if (g->editBarOpen && isEditBrushTool() && (GetKeyState(VK_SHIFT) & 0x8000)) {
+        const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (shiftDown && g->editBarOpen && isEditBrushTool()) {
           g->editBrushRadiusNorm =
               std::clamp(g->editBrushRadiusNorm + (delta > 0 ? 0.004f : -0.004f), 0.006f, 0.080f);
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
-        if (g->pdfPageCount > 1 && (GetKeyState(VK_SHIFT) & 0x8000)) {
-          navigatePdfPage(g->pdfCurrentPage + (delta > 0 ? -1 : 1));
+        const D2D1_RECT_F stage = previewStageRect(g->layout.previewCanvas);
+        const D2D1_RECT_F dst = previewImageDestRect();
+        const float stageW = std::max(1.0f, stage.right - stage.left);
+        const float stageH = std::max(1.0f, stage.bottom - stage.top);
+        const float dw = dst.right - dst.left;
+        const float dh = dst.bottom - dst.top;
+        if (shiftDown) {
+          if (dw > stageW + 4.0f) {
+            g->previewPanX += (delta > 0 ? 1.0f : -1.0f) * 110.0f;
+            clampPreviewPan();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (g->pdfPageCount > 1) {
+            navigatePdfPage(g->pdfCurrentPage + (delta > 0 ? -1 : 1));
+            return 0;
+          }
+        }
+        // Natural scrolling for long/zoomed screenshots: plain wheel scrolls vertically, Ctrl+Wheel zooms.
+        if (!ctrlDown && dh > stageH + 4.0f) {
+          g->previewPanY += (delta > 0 ? 1.0f : -1.0f) * 110.0f;
+          clampPreviewPan();
+          InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
         float factor = (delta > 0) ? 1.15f : (1.0f / 1.15f);
@@ -13280,7 +13448,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return TRUE;
         }
         if (g->previewBmp &&
-            (ptInRect(g->layout.previewComparePill, dp.x, dp.y) ||
+            (g->previewVThumbDown || g->previewVThumbHot ||
+             ptInRect(g->layout.previewComparePill, dp.x, dp.y) ||
              ptInRect(g->layout.previewSmartApplyBtn, dp.x, dp.y) ||
              ptInRect(g->layout.previewSmartCloseBtn, dp.x, dp.y) ||
              (g->editBarOpen &&
@@ -13362,7 +13531,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g->previewBmp = newBmp;
             g->imgPixelW = w;
             g->imgPixelH = h;
-            g->previewPanX = g->previewPanY = 0.0f;
             g->previewCleanupCache.clear();
             if (g->imageCleanup.applyToAllPdfPages && g->imageCleanup.isActive()) {
               rebuildEditedPreviewBitmap();
@@ -13370,7 +13538,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
               release(g->previewEditedBmp);
               release(g->previewOrigWorkBmp);
             }
-            clampPreviewPan();
           } else {
             setInfoBar(InfoSeverity::Error,
                        L"PDF 第 " + std::to_wstring(res->pageIndex + 1) + L" 页预览解码失败：" +
@@ -13382,6 +13549,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                          (res->err.empty() ? L"未知错误" : res->err));
         }
         layoutUI();
+        resetPreviewViewForCurrentImage();
         InvalidateRect(hwnd, nullptr, FALSE);
       } else if (g->pdfDoc && g->pdfDoc->isOpen() && g->pdfLoadingPage >= 0 &&
                  g->pdfLoadingPage == g->pdfCurrentPage) {
