@@ -178,7 +178,11 @@ inline cv::Mat applyQuarterRotation(const cv::Mat& src, int quarter) {
 
 inline cv::Mat estimateLocalPaperBg(const cv::Mat& bgr) {
   const int h = bgr.rows, w = bgr.cols;
-  const double scale = (std::max(h, w) > 240) ? (240.0 / (double)std::max(h, w)) : 1.0;
+  const int64_t px = (int64_t)h * (int64_t)w;
+  double scale = (px > 60000) ? std::sqrt(60000.0 / (double)px) : 1.0;
+  if (std::max(h, w) * scale > 1024.0) {
+    scale = 1024.0 / (double)std::max(h, w);
+  }
   cv::Mat scaled;
   if (scale < 1.0) {
     cv::resize(bgr, scaled,
@@ -188,7 +192,7 @@ inline cv::Mat estimateLocalPaperBg(const cv::Mat& bgr) {
   } else {
     scaled = bgr;
   }
-  const int k = std::clamp(((std::min(scaled.rows, scaled.cols) / 4) | 1), 21, 55);
+  const int k = std::clamp(((std::min(scaled.rows, scaled.cols) / 3) | 1), 15, 55);
   cv::Mat dilated, blurred, bg;
   cv::dilate(scaled, dilated,
              cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k, k)));
@@ -254,8 +258,8 @@ inline cv::Mat buildTextAndGridGuard(const cv::Mat& bgr, const cv::Mat& gray) {
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
   cv::subtract(lineBin, thickBlobs, thinOnly);
 
-  const int hk = std::max(28, w / 16);
-  const int vk = std::max(28, h / 14);
+  const int hk = std::clamp(w / 16, 28, 120);
+  const int vk = std::clamp(h / 14, 28, 120);
   cv::Mat hLines, vLines;
   cv::morphologyEx(thinOnly, hLines, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
@@ -284,8 +288,8 @@ inline cv::Mat buildRedBorderGuard(const cv::Mat& bgr) {
     }
   }
   if (count < 100) return cv::Mat();
-  const int hk = std::max(36, w / 10);
-  const int vk = std::max(36, h / 8);
+  const int hk = std::clamp(w / 10, 36, 160);
+  const int vk = std::clamp(h / 8, 36, 160);
   cv::Mat rH, rV, borders;
   cv::morphologyEx(redMask, rH, cv::MORPH_OPEN,
                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
@@ -380,10 +384,12 @@ inline ColorSample makeColorSampleFromBgr(uint8_t b, uint8_t g, uint8_t r, float
 
 }  // namespace editor_detail
 
-// Builds or refreshes the precomputed cleanup cache. Pass maxLongEdge = 1280 for real-time
-// GUI preview (<10 ms updates) or 0 for full-resolution recognition.
+// Builds or refreshes the precomputed cleanup cache.
+// Pass maxLongEdge = 0 for full-resolution recognition; for GUI preview, pass the GPU max
+// texture edge (e.g. 16384) and a total pixel budget so super-long screenshots stay razor sharp
+// instead of being crushed down to a tiny width.
 inline bool buildCleanupCache(const cv::Mat& srcBgr, int rotateQuarter, int maxLongEdge,
-                              CleanupPrecompCache* cache) {
+                              CleanupPrecompCache* cache, int64_t maxPixels = 20000000) {
   if (!cache || srcBgr.empty()) return false;
   const int q = ((rotateQuarter % 4) + 4) % 4;
   if (cache->valid() && cache->rotateQuarter == q && cache->maxLongEdge == maxLongEdge) {
@@ -392,8 +398,17 @@ inline bool buildCleanupCache(const cv::Mat& srcBgr, int rotateQuarter, int maxL
   cv::Mat rot = editor_detail::applyQuarterRotation(srcBgr, q);
   if (rot.empty() || rot.rows < 8 || rot.cols < 8) return false;
 
-  if (maxLongEdge > 0 && std::max(rot.rows, rot.cols) > maxLongEdge) {
-    const double s = (double)maxLongEdge / (double)std::max(rot.rows, rot.cols);
+  double s = 1.0;
+  if (maxLongEdge > 0) {
+    if (std::max(rot.rows, rot.cols) > maxLongEdge) {
+      s = std::min(s, (double)maxLongEdge / (double)std::max(rot.rows, rot.cols));
+    }
+    const int64_t totalPx = (int64_t)rot.rows * (int64_t)rot.cols;
+    if (maxPixels > 0 && totalPx > maxPixels) {
+      s = std::min(s, std::sqrt((double)maxPixels / (double)totalPx));
+    }
+  }
+  if (s < 0.999) {
     cv::resize(rot, cache->workBgr,
                cv::Size(std::max(8, (int)std::lround(rot.cols * s)),
                         std::max(8, (int)std::lround(rot.rows * s))),

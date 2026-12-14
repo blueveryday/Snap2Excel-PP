@@ -4828,8 +4828,13 @@ bool ensurePreviewCleanupCache() {
   const bool wasValid =
       g->previewCleanupCache.valid() &&
       g->previewCleanupCache.rotateQuarter == ((g->imageCleanup.rotateQuarter % 4) + 4) % 4;
+  int maxTex = 16384;
+  if (g->dc) {
+    maxTex = std::clamp<int>((int)g->dc->GetMaximumBitmapSize(), 4096, 16384);
+  }
   const bool ok = tr::buildCleanupCache(g->previewRawBgr, g->imageCleanup.rotateQuarter,
-                                        /*maxLongEdge=*/1280, &g->previewCleanupCache);
+                                        /*maxLongEdge=*/maxTex, &g->previewCleanupCache,
+                                        /*maxPixels=*/20000000);
   if (ok && !wasValid) {
     g->smartHint = tr::autoDetectInterference(g->previewCleanupCache);
     if (!g->imageCleanup.isActive() && g->smartHint.any() &&
@@ -6486,6 +6491,11 @@ void paintPreviewCard() {
                            g->imageCleanup.isActive() && g->previewEditedBmp &&
                            g->previewOrigWorkBmp;
     if (showSplit) {
+      const D2D1_RECT_F visStage = previewStageRect(canvas);
+      const float visTop = std::max(dst.top, visStage.top);
+      const float visBot = std::min(dst.bottom, visStage.bottom);
+      const float visLeft = std::max(dst.left, visStage.left);
+      const float visRight = std::min(dst.right, visStage.right);
       const float splitX = dst.left + std::clamp(g->compareSplitX, 0.05f, 0.95f) * dw;
       // Left half: original uncleaned reference
       g->dc->PushAxisAlignedClip(D2D1::RectF(dst.left, dst.top, splitX, dst.bottom),
@@ -6497,26 +6507,34 @@ void paintPreviewCard() {
                                  D2D1_ANTIALIAS_MODE_ALIASED);
       g->dc->DrawBitmap(g->previewEditedBmp, dst, 1.0f, interp, nullptr, nullptr);
       g->dc->PopAxisAlignedClip();
-      // Vertical divider + draggable circular handle + subtle labels
-      setBrush(rgba(255, 255, 255, 0.92f));
-      g->dc->DrawLine(D2D1::Point2F(splitX, dst.top), D2D1::Point2F(splitX, dst.bottom), g->brush,
+      // Vertical divider + draggable circular handle + viewport-pinned labels
+      setBrush(rgba(0, 0, 0, 0.28f));
+      g->dc->DrawLine(D2D1::Point2F(splitX, visTop), D2D1::Point2F(splitX, visBot), g->brush,
+                      4.0f);
+      setBrush(rgba(255, 255, 255, 0.96f));
+      g->dc->DrawLine(D2D1::Point2F(splitX, visTop), D2D1::Point2F(splitX, visBot), g->brush,
                       2.0f);
-      const float hy = (dst.top + dst.bottom) * 0.5f;
-      setBrush(g->theme.accent);
-      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy), 13.0f, 13.0f), g->brush);
-      setBrush(rgba(255, 255, 255, 0.95f));
-      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy), 13.0f, 13.0f), g->brush, 1.6f);
-      drawText(L"◂▸", g->fmtMicro, D2D1::RectF(splitX - 11.0f, hy - 8.0f, splitX + 11.0f, hy + 8.0f),
-               rgba(255, 255, 255, 1.0f));
-      if (splitX - dst.left >= 52.0f) {
-        D2D1_RECT_F lb = D2D1::RectF(dst.left + 8.0f, dst.top + 8.0f, dst.left + 48.0f, dst.top + 28.0f);
-        fillRound(lb, 10.0f, rgba(0, 0, 0, 0.52f));
-        drawText(L"原图", g->fmtMicro, lb, rgba(255, 255, 255, 0.95f));
+      if (visBot - visTop >= 36.0f) {
+        const float hy = (visTop + visBot) * 0.5f;
+        setBrush(rgba(0, 0, 0, 0.25f));
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy + 1.5f), 14.0f, 14.0f), g->brush);
+        setBrush(g->theme.accent);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy), 13.0f, 13.0f), g->brush);
+        setBrush(rgba(255, 255, 255, 0.96f));
+        g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy), 13.0f, 13.0f), g->brush, 1.6f);
+        drawText(L"◂▸", g->fmtMicro, D2D1::RectF(splitX - 11.0f, hy - 8.0f, splitX + 11.0f, hy + 8.0f),
+                 rgba(255, 255, 255, 1.0f));
       }
-      if (dst.right - splitX >= 60.0f) {
-        D2D1_RECT_F rb = D2D1::RectF(dst.right - 56.0f, dst.top + 8.0f, dst.right - 8.0f, dst.top + 28.0f);
-        fillRound(rb, 10.0f, rgba(0, 0, 0, 0.52f));
-        drawText(L"清理后", g->fmtMicro, rb, rgba(255, 255, 255, 0.95f));
+      const float badgeY = visTop + 10.0f;
+      if (splitX - visLeft >= 54.0f) {
+        D2D1_RECT_F lb = D2D1::RectF(splitX - 50.0f, badgeY, splitX - 8.0f, badgeY + 22.0f);
+        fillRound(lb, 11.0f, rgba(0, 0, 0, 0.62f));
+        drawText(L"原图", g->fmtMicro, lb, rgba(255, 255, 255, 0.96f));
+      }
+      if (visRight - splitX >= 62.0f) {
+        D2D1_RECT_F rb = D2D1::RectF(splitX + 8.0f, badgeY, splitX + 58.0f, badgeY + 22.0f);
+        fillRound(rb, 11.0f, rgba(0, 0, 0, 0.62f));
+        drawText(L"清理后", g->fmtMicro, rb, rgba(255, 255, 255, 0.96f));
       }
     } else {
       g->dc->DrawBitmap(activeBmp, dst, 1.0f, interp, nullptr, nullptr);
@@ -6629,8 +6647,10 @@ void paintPreviewCard() {
       const std::wstring cmpLbl = g->compareSplitMode ? L"退出对比" : L"对比原图";
       const float pw = textWidth(cmpLbl, g->fmtCaption) + 20.0f;
       const float ph = 26.0f;
+      const D2D1_RECT_F cmpStage = previewStageRect(canvas);
+      const float rightMargin = (dh > (cmpStage.bottom - cmpStage.top) + 4.0f) ? 20.0f : 10.0f;
       g->layout.previewComparePill =
-          D2D1::RectF(canvas.right - pw - 10.0f, canvas.top + 10.0f, canvas.right - 10.0f,
+          D2D1::RectF(canvas.right - pw - rightMargin, canvas.top + 10.0f, canvas.right - rightMargin,
                       canvas.top + 10.0f + ph);
       const bool active = g->compareSplitMode || g->editCompareHolding;
       fillRound(g->layout.previewComparePill, ph * 0.5f,
