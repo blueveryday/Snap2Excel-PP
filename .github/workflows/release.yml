@@ -187,6 +187,10 @@ jobs:
           if errorlevel 1 exit /b 1
           if exist build\prev-release rmdir /s /q build\prev-release
 
+      - name: Verify main bundle
+        shell: cmd
+        run: python tools\verify_release_bundle.py --dir build\release\Snap2Excel-PP-%VERSION%
+
       - name: Select full bundle format
         shell: pwsh
         run: |
@@ -217,10 +221,6 @@ jobs:
           } else {
             "FULL_ASSET=Snap2Excel-PP-win64-cuda-full.zip" >> $env:GITHUB_ENV
           }
-
-      - name: Verify main bundle
-        shell: cmd
-        run: python tools\verify_release_bundle.py --dir build\release\Snap2Excel-PP-%VERSION%
 
       - name: Golden verification (public corpus)
         shell: bash

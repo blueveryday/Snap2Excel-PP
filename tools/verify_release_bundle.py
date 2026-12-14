@@ -153,6 +153,13 @@ def main():
         path = folder / name
         if not path.is_file():
             continue
+        if path.suffix.lower() not in (".exe", ".dll"):
+            if path.stat().st_size <= 0:
+                print(f"[X] {name}: empty data file")
+                failures += 1
+            else:
+                print(f"[ok] {name}: data file ({path.stat().st_size} bytes)")
+            continue
         try:
             pe = PE(path)
         except (ValueError, IndexError, struct.error) as e:
