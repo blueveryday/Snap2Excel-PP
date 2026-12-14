@@ -1715,16 +1715,20 @@ AppliedPreprocess applyConfiguredPreprocessing(const cv::Mat& bgrIn, const Enhan
     return out;
   }
 
-  // Manual mode: honor the user's individual flags (all off by default for Golden Test parity).
-  const PreprocessOptions ppOpt =
-      isPdfPage
-          ? PreprocessOptions{false, enhance.invertDarkMode, false, false, false, false,
-                              enhance.denoiseSharpen, enhance.denoiseSharpen,
-                              enhance.denoiseSharpen, false}
-          : PreprocessOptions{enhance.cropMargins, enhance.invertDarkMode, enhance.deskew,
-                              enhance.removeWatermark, false, enhance.denoiseSharpen,
-                              enhance.denoiseSharpen, enhance.denoiseSharpen,
-                              enhance.denoiseSharpen, enhance.cropMargins};
+  // Manual mode: honor each individual user flag 1:1 (all off by default for Golden Test parity).
+  PreprocessOptions ppOpt{};
+  ppOpt.cropMargins = !isPdfPage && enhance.cropMargins;
+  ppOpt.stripWindowChrome = !isPdfPage && enhance.stripWindowChrome;
+  ppOpt.cropTableRoi = !isPdfPage && enhance.cropTableRoi;
+  ppOpt.dewarpPerspective = !isPdfPage && enhance.dewarpPerspective;
+  ppOpt.deskew = !isPdfPage && enhance.deskew;
+  ppOpt.invertDarkMode = enhance.invertDarkMode;
+  ppOpt.removeWatermark = !isPdfPage && enhance.removeWatermark;
+  ppOpt.removeRedStamp = !isPdfPage && enhance.removeRedStamp;
+  ppOpt.normalizeScan = !isPdfPage && enhance.normalizeScan;
+  ppOpt.denoiseSpeckle = enhance.denoiseSpeckle;
+  ppOpt.boostFadedInk = enhance.boostFadedInk;
+  ppOpt.sharpenBlurry = enhance.sharpenBlurry;
   if (ppOpt.any()) {
     out.modeLabel = "自定义";
     report(4, L"预处理模式：自定义，正在预处理…");

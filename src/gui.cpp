@@ -187,7 +187,6 @@ constexpr int kSetHitClose = 1;
 constexpr int kSetHitDone = 2;
 constexpr int kSetHitResetAll = 3;
 constexpr int kSetHitAutoCopyTsv = 4;
-constexpr int kSetHitEnhanceCrop = 5;
 constexpr int kSetHitXlsxSmartTypes = 6;
 constexpr int kSetHitXlsxVisualStyle = 7;
 constexpr int kSetHitAutoCheckUpdate = 8;
@@ -214,12 +213,7 @@ constexpr int kInpHitSecondary = 2;
 constexpr int kInpHitClose = 3;
 constexpr int kInpHitEdit = 4;
 constexpr int kInpHitReveal = 5;
-constexpr int kSetHitEnhanceInvert = 9;
-constexpr int kSetHitEnhanceDeskew = 10;
-constexpr int kSetHitEnhanceRefine = 11;
-constexpr int kSetHitEnhanceColorRules = 12;
 constexpr int kSetHitAutoRecognize = 13;
-constexpr int kSetHitEnhanceWatermark = 14;
 constexpr int kSetHitAutoCopyTsvBackground = 15;
 constexpr int kSetHitPdfTextLayer = 16;
 constexpr int kSetHitPdfMergePages = 17;
@@ -229,22 +223,55 @@ constexpr int kSetHitCloseActionBase = 60;  // 60..62: 3-way segmented control
 constexpr int kSetHitThemeModeBase = 70;    // 70..72: 3-way segmented control
 constexpr int kSetHitCachePolicyBase = 80;  // 80..82: 3-way segmented control
 constexpr int kSetHitPdfDpiBase = 90;       // 90..92: 3-way segmented control (150/200/300 DPI)
+constexpr int kSetHitEnhanceBase = 300;     // 300..313: granular enhance toggle cards
 
 struct EnhanceItemMeta {
   const wchar_t* shortLabel;
   const wchar_t* title;
   const wchar_t* subtitle;
+  const char* settingKey;
+  int group;  // 0: 裁切与几何校正, 1: 干扰与色彩清理, 2: 画质与扫描修复, 3: 识别与网格增强
   bool tr::EnhanceOptions::*field;
 };
 
-constexpr int kEnhanceItemCount = 6;
+constexpr int kEnhanceGroupCount = 4;
+constexpr const wchar_t* kEnhanceGroupTitles[kEnhanceGroupCount] = {
+    L"裁切与几何校正",
+    L"干扰与色彩清理",
+    L"画质与扫描修复",
+    L"识别与网格增强",
+};
+
+constexpr int kEnhanceItemCount = 14;
 constexpr EnhanceItemMeta kEnhanceItems[kEnhanceItemCount] = {
-    {L"去留白", L"纯色留白裁剪", L"裁掉四周占比 ≥ 8% 的纯色留白或壁纸", &tr::EnhanceOptions::cropMargins},
-    {L"深色反色", L"深色模式反色", L"深色背景与浅色文字自动反色为浅色底", &tr::EnhanceOptions::invertDarkMode},
-    {L"纠偏", L"轻微倾斜校正", L"检测 0.6°~15° 拍摄或截图倾斜并拉正", &tr::EnhanceOptions::deskew},
-    {L"二次精识", L"低置信度二次识别", L"对低置信度文本区域扩边锐化后重识别", &tr::EnhanceOptions::refineLowConf},
-    {L"彩色格线", L"彩色表格线检测", L"额外检测浅蓝、浅绿等低对比度彩色边框", &tr::EnhanceOptions::colorRules},
-    {L"去水印", L"水印去除", L"识别前擦除覆盖在表格上的大面积半透明水印", &tr::EnhanceOptions::removeWatermark},
+    {L"去留白", L"纯色留白裁剪", L"裁掉四周占比 ≥ 8% 的纯色留白或壁纸，保留更高有效分辨率",
+     "enhanceCropMargins", 0, &tr::EnhanceOptions::cropMargins},
+    {L"去工具栏", L"去除窗口工具栏", L"裁掉截图顶部的深色浏览器或阅读器窗口工具栏",
+     "enhanceStripWindowChrome", 0, &tr::EnhanceOptions::stripWindowChrome},
+    {L"表格裁切", L"表格区域裁切", L"从杂乱页面或窗口截图中定位并裁出有线表格主体",
+     "enhanceCropTableRoi", 0, &tr::EnhanceOptions::cropTableRoi},
+    {L"透视矫正", L"四点透视矫正", L"检测倾斜拍摄的四边形表格并做透视拉平",
+     "enhanceDewarpPerspective", 0, &tr::EnhanceOptions::dewarpPerspective},
+    {L"轻微纠偏", L"轻微倾斜校正", L"基于霍夫直线检测 0.6°~15° 轻微倾斜并旋转拉正",
+     "enhanceDeskew", 0, &tr::EnhanceOptions::deskew},
+    {L"深色反色", L"深色模式反色", L"检测深色背景与浅色文字并反色为浅色底，适配本地模型",
+     "enhanceInvertDarkMode", 1, &tr::EnhanceOptions::invertDarkMode},
+    {L"去水印", L"水印去除", L"识别前擦除斜向平铺与大面积半透明水印，避免误读成文字",
+     "enhanceWatermark", 1, &tr::EnhanceOptions::removeWatermark},
+    {L"去红章", L"红色公章去除", L"擦除覆盖在表格上的红色圆形公章与银行印章，保留下方黑字",
+     "enhanceRedStamp", 1, &tr::EnhanceOptions::removeRedStamp},
+    {L"阴影匀光", L"扫描阴影匀光", L"估计局部纸面光照并消除拍照/扫描件阴影与灰底",
+     "enhanceNormalizeScan", 2, &tr::EnhanceOptions::normalizeScan},
+    {L"去噪点", L"复印噪点去除", L"选择性去除孤立椒盐噪点与复印黑点，不损伤笔画与细线",
+     "enhanceDenoiseSpeckle", 2, &tr::EnhanceOptions::denoiseSpeckle},
+    {L"褪色增强", L"褪色字迹增强", L"拉升热敏小票与淡印表格的字迹对比度",
+     "enhanceBoostFadedInk", 2, &tr::EnhanceOptions::boostFadedInk},
+    {L"模糊锐化", L"模糊图像锐化", L"对失焦或压缩发虚的图像做适度反锐化掩模增强",
+     "enhanceSharpenBlurry", 2, &tr::EnhanceOptions::sharpenBlurry},
+    {L"二次精识", L"低置信度二次识别", L"对置信度 < 0.85 的文本区域扩边、锐化并放大重识别",
+     "enhanceRefineLowConf", 3, &tr::EnhanceOptions::refineLowConf},
+    {L"彩色格线", L"彩色表格线检测", L"额外检测浅蓝、浅绿等低对比度彩色边框，改善跨线拆分与网格重建",
+     "enhanceColorRules", 3, &tr::EnhanceOptions::colorRules},
 };
 
 constexpr float kToggleSwitchW = 34.0f;
@@ -319,7 +346,7 @@ constexpr int kCtrlTableZoomFit = 132;
 constexpr int kCtrlTableZoom100 = 133;
 constexpr int kCtrlTableZoomIn = 134;
 constexpr int kCtrlToggleAutoCopy = 136;
-constexpr int kCtrlEnhanceChipBase = 137;  // 137..142: direct 1-click enhance toggle chips
+constexpr int kCtrlEnhanceChipBase = 200;  // 200..213: direct 1-click enhance toggle chips
 constexpr int kCtrlEnhanceClear = 143;     // reset all enhance chips to off
 constexpr int kCtrlClearImage = 144;       // clear current image and recognition result
 constexpr int kCtrlComboAlgorithm = 145;   // table algorithm selector (Self / MinerU Basic / Standard / Advanced)
@@ -1142,13 +1169,12 @@ struct AppState {
   D2D1_RECT_F settingsAutoRecognizeRect{};
   D2D1_RECT_F settingsXlsxSmartRect{};
   D2D1_RECT_F settingsXlsxStyleRect{};
-  // Tab 1: 图像增强
-  D2D1_RECT_F settingsEnhanceCropRect{};
-  D2D1_RECT_F settingsEnhanceInvertRect{};
-  D2D1_RECT_F settingsEnhanceDeskewRect{};
-  D2D1_RECT_F settingsEnhanceWatermarkRect{};
-  D2D1_RECT_F settingsEnhanceRefineRect{};
-  D2D1_RECT_F settingsEnhanceColorRulesRect{};
+  // Tab 1: 图像增强 (scrollable list grouped into 4 categories)
+  D2D1_RECT_F settingsEnhanceViewport{};
+  D2D1_RECT_F settingsEnhanceGroupRects[kEnhanceGroupCount]{};
+  D2D1_RECT_F settingsEnhanceRects[kEnhanceItemCount]{};
+  float settingsEnhanceScrollY = 0.0f;
+  float settingsEnhanceMaxScrollY = 0.0f;
   // Tab 2: PDF 文档
   D2D1_RECT_F settingsPdfTextLayerRect{};
   D2D1_RECT_F settingsPdfMergeRect{};
@@ -2366,22 +2392,10 @@ tr::OcrDevice dirToOcrDevice(const std::wstring& dir) {
 int matchEnhanceTemplateIndex(const tr::EnhanceOptions& e) {
   if (e.mode == tr::PreprocessMode::Auto) return 0;
   if (e.all()) return 5;
-  if (e.cropMargins && !e.invertDarkMode && e.deskew && e.refineLowConf && !e.colorRules &&
-      !e.removeWatermark && e.denoiseSharpen) {
-    return 4;
-  }
-  if (e.cropMargins && !e.invertDarkMode && e.deskew && e.refineLowConf && !e.colorRules &&
-      !e.removeWatermark && !e.denoiseSharpen) {
-    return 1;
-  }
-  if (e.cropMargins && !e.invertDarkMode && !e.deskew && e.refineLowConf && !e.colorRules &&
-      e.removeWatermark && !e.denoiseSharpen) {
-    return 2;
-  }
-  if (e.cropMargins && e.invertDarkMode && !e.deskew && e.refineLowConf && e.colorRules &&
-      !e.removeWatermark && !e.denoiseSharpen) {
-    return 3;
-  }
+  if (e.sameFlags(tr::EnhanceOptions::forPreset(tr::PreprocessMode::ScanPhoto))) return 1;
+  if (e.sameFlags(tr::EnhanceOptions::forPreset(tr::PreprocessMode::Interference))) return 2;
+  if (e.sameFlags(tr::EnhanceOptions::forPreset(tr::PreprocessMode::DarkColor))) return 3;
+  if (e.sameFlags(tr::EnhanceOptions::forPreset(tr::PreprocessMode::LowQuality))) return 4;
   return 0;
 }
 
@@ -3022,7 +3036,8 @@ void layoutUI() {
           c->inSidebarScroll = true;
         }
       }
-      cy += 2.0f * chipH + chipGap + 8.0f;
+      const int chipRows = (kEnhanceItemCount + 2) / 3;
+      cy += (float)chipRows * chipH + (float)std::max(0, chipRows - 1) * chipGap + 8.0f;
 
       if (Ctrl* c = findCtrl(kCtrlResetModels)) {
         c->rect = D2D1::RectF(innerX, cy, innerX + innerW, cy + 28.0f);
@@ -3531,13 +3546,41 @@ void layoutModals() {
     g->settingsXlsxSmartRect = D2D1::RectF(contentL, T + 318.0f, contentR, T + 374.0f);
     g->settingsXlsxStyleRect = D2D1::RectF(contentL, T + 382.0f, contentR, T + 438.0f);
 
-    // Tab 1: 图像增强 (six 56-high cards; tighter 6 px gap keeps them above the footer)
-    g->settingsEnhanceCropRect = D2D1::RectF(contentL, T + 92.0f, contentR, T + 148.0f);
-    g->settingsEnhanceInvertRect = D2D1::RectF(contentL, T + 154.0f, contentR, T + 210.0f);
-    g->settingsEnhanceDeskewRect = D2D1::RectF(contentL, T + 216.0f, contentR, T + 272.0f);
-    g->settingsEnhanceWatermarkRect = D2D1::RectF(contentL, T + 278.0f, contentR, T + 334.0f);
-    g->settingsEnhanceRefineRect = D2D1::RectF(contentL, T + 372.0f, contentR, T + 428.0f);
-    g->settingsEnhanceColorRulesRect = D2D1::RectF(contentL, T + 434.0f, contentR, T + 490.0f);
+    // Tab 1: 图像增强 (scrollable 4-group list of 14 granular toggle cards)
+    {
+      const float vpTop = T + 68.0f;
+      const float vpBot = footerTop - 10.0f;
+      g->settingsEnhanceViewport = D2D1::RectF(contentL - 2.0f, vpTop, contentR + 10.0f, vpBot);
+      const float cardR = contentR - 8.0f;  // leave room for slim scrollbar
+      const float cardH = 54.0f;
+      const float cardGap = 6.0f;
+      float ey = vpTop + 2.0f;
+      for (int grp = 0; grp < kEnhanceGroupCount; ++grp) {
+        if (grp > 0) ey += 8.0f;
+        g->settingsEnhanceGroupRects[grp] = D2D1::RectF(contentL, ey, cardR, ey + 18.0f);
+        ey += 22.0f;
+        for (int i = 0; i < kEnhanceItemCount; ++i) {
+          if (kEnhanceItems[i].group != grp) continue;
+          g->settingsEnhanceRects[i] = D2D1::RectF(contentL, ey, cardR, ey + cardH);
+          ey += cardH + cardGap;
+        }
+      }
+      const float totalH = (ey - cardGap) - vpTop;
+      const float vpH = std::max(1.0f, vpBot - vpTop);
+      g->settingsEnhanceMaxScrollY = std::max(0.0f, totalH - vpH + 4.0f);
+      g->settingsEnhanceScrollY =
+          std::clamp(g->settingsEnhanceScrollY, 0.0f, g->settingsEnhanceMaxScrollY);
+      if (g->settingsEnhanceScrollY > 0.0f) {
+        for (int grp = 0; grp < kEnhanceGroupCount; ++grp) {
+          g->settingsEnhanceGroupRects[grp].top -= g->settingsEnhanceScrollY;
+          g->settingsEnhanceGroupRects[grp].bottom -= g->settingsEnhanceScrollY;
+        }
+        for (int i = 0; i < kEnhanceItemCount; ++i) {
+          g->settingsEnhanceRects[i].top -= g->settingsEnhanceScrollY;
+          g->settingsEnhanceRects[i].bottom -= g->settingsEnhanceScrollY;
+        }
+      }
+    }
 
     // Tab 2: PDF 文档
     g->settingsPdfTextLayerRect = D2D1::RectF(contentL, T + 96.0f, contentR, T + 152.0f);
@@ -7698,33 +7741,36 @@ void paintSettings() {
   } else if (g->settingsTab == kSettingsTabEnhance) {
     drawText(L"图像增强", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
-    drawText(L"可在主界面选择自动识别或预设模式；切换下方任一单项将自动进入自定义模式（腾讯云模式不适用）。",
+    drawText(L"可在主界面选择智能自动或预设模板；切换下方任一单项将自动进入自定义模式（腾讯云模式不适用）。",
              g->fmtCaption, D2D1::RectF(contentL, T + 44.0f, contentR, T + 62.0f),
              g->theme.textTertiary);
 
-    drawText(L"图像预处理", g->fmtSection,
-             D2D1::RectF(contentL, T + 70.0f, contentR, T + 88.0f), g->theme.textPrimary);
-    paintToggleCard(g->settingsEnhanceCropRect, kSetHitEnhanceCrop, L"纯色留白裁剪",
-                    L"自动裁掉四周占比 ≥ 8% 的纯色留白或壁纸，保留更高表格有效分辨率",
-                    g->enhance.cropMargins);
-    paintToggleCard(g->settingsEnhanceInvertRect, kSetHitEnhanceInvert, L"深色模式反色",
-                    L"检测深色背景与浅色文字并反色为浅色底，适配本地 OCR 与表格模型",
-                    g->enhance.invertDarkMode);
-    paintToggleCard(g->settingsEnhanceDeskewRect, kSetHitEnhanceDeskew, L"轻微倾斜校正",
-                    L"基于霍夫直线检测 0.6°~15° 拍摄或截图倾斜并自动旋转拉正",
-                    g->enhance.deskew);
-    paintToggleCard(g->settingsEnhanceWatermarkRect, kSetHitEnhanceWatermark, L"水印去除",
-                    L"识别前擦除覆盖在表格上的大面积半透明水印（如页脚页码），避免水印被读成单元格文字",
-                    g->enhance.removeWatermark);
+    const D2D1_RECT_F& vp = g->settingsEnhanceViewport;
+    g->dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (int grp = 0; grp < kEnhanceGroupCount; ++grp) {
+      const D2D1_RECT_F& gr = g->settingsEnhanceGroupRects[grp];
+      if (gr.bottom >= vp.top && gr.top <= vp.bottom) {
+        drawText(kEnhanceGroupTitles[grp], g->fmtSection, gr, g->theme.textPrimary);
+      }
+      for (int i = 0; i < kEnhanceItemCount; ++i) {
+        if (kEnhanceItems[i].group != grp) continue;
+        const D2D1_RECT_F& cr = g->settingsEnhanceRects[i];
+        if (cr.bottom < vp.top || cr.top > vp.bottom) continue;
+        paintToggleCard(cr, kSetHitEnhanceBase + i, kEnhanceItems[i].title,
+                        kEnhanceItems[i].subtitle, g->enhance.*(kEnhanceItems[i].field));
+      }
+    }
+    g->dc->PopAxisAlignedClip();
 
-    drawText(L"识别与网格增强", g->fmtSection,
-             D2D1::RectF(contentL, T + 348.0f, contentR, T + 366.0f), g->theme.textPrimary);
-    paintToggleCard(g->settingsEnhanceRefineRect, kSetHitEnhanceRefine, L"低置信度二次识别",
-                    L"对置信度 < 0.85 的文本区域扩边、锐化并放大重识别（每图最多 24 处）",
-                    g->enhance.refineLowConf);
-    paintToggleCard(g->settingsEnhanceColorRulesRect, kSetHitEnhanceColorRules, L"彩色表格线检测",
-                    L"额外检测浅蓝、浅绿等低对比度彩色边框，改善跨线拆分与网格重建",
-                    g->enhance.colorRules);
+    if (g->settingsEnhanceMaxScrollY > 0.5f && vp.bottom > vp.top) {
+      const float vpH = std::max(1.0f, vp.bottom - vp.top);
+      const float totalH = vpH + g->settingsEnhanceMaxScrollY;
+      const float thumbH = std::max(28.0f, vpH * (vpH / totalH));
+      const float frac = g->settingsEnhanceScrollY / g->settingsEnhanceMaxScrollY;
+      const float thumbY = vp.top + frac * (vpH - thumbH);
+      D2D1_RECT_F thumbRect = D2D1::RectF(contentR - 1.5f, thumbY, contentR + 2.5f, thumbY + thumbH);
+      fillRound(thumbRect, 2.0f, g->theme.scrollThumb);
+    }
   } else if (g->settingsTab == kSettingsTabPdf) {
     drawText(L"PDF 文档", g->fmtDialogTitle,
              D2D1::RectF(contentL, T + 14.0f, R - 48.0f, T + 42.0f), g->theme.textPrimary);
@@ -8194,12 +8240,11 @@ int hitSettingsElement(float x, float y) {
     if (ptInRect(g->settingsXlsxSmartRect, x, y)) return kSetHitXlsxSmartTypes;
     if (ptInRect(g->settingsXlsxStyleRect, x, y)) return kSetHitXlsxVisualStyle;
   } else if (g->settingsTab == kSettingsTabEnhance) {
-    if (ptInRect(g->settingsEnhanceCropRect, x, y)) return kSetHitEnhanceCrop;
-    if (ptInRect(g->settingsEnhanceInvertRect, x, y)) return kSetHitEnhanceInvert;
-    if (ptInRect(g->settingsEnhanceDeskewRect, x, y)) return kSetHitEnhanceDeskew;
-    if (ptInRect(g->settingsEnhanceWatermarkRect, x, y)) return kSetHitEnhanceWatermark;
-    if (ptInRect(g->settingsEnhanceRefineRect, x, y)) return kSetHitEnhanceRefine;
-    if (ptInRect(g->settingsEnhanceColorRulesRect, x, y)) return kSetHitEnhanceColorRules;
+    if (ptInRect(g->settingsEnhanceViewport, x, y)) {
+      for (int i = 0; i < kEnhanceItemCount; ++i) {
+        if (ptInRect(g->settingsEnhanceRects[i], x, y)) return kSetHitEnhanceBase + i;
+      }
+    }
   } else if (g->settingsTab == kSettingsTabPdf) {
     if (ptInRect(g->settingsPdfTextLayerRect, x, y)) return kSetHitPdfTextLayer;
     if (ptInRect(g->settingsPdfMergeRect, x, y)) return kSetHitPdfMergePages;
@@ -8509,13 +8554,17 @@ void loadHotkeySettings() {
   g->autoCopyTsvBackground = g->autoCopyTsv;
   readBool("autoCopyTsvBackground", g->autoCopyTsvBackground);
   readBool("autoRecognize", g->autoRecognize);
-  readBool("enhanceCropMargins", g->enhance.cropMargins);
-  readBool("enhanceInvertDarkMode", g->enhance.invertDarkMode);
-  readBool("enhanceDeskew", g->enhance.deskew);
-  readBool("enhanceRefineLowConf", g->enhance.refineLowConf);
-  readBool("enhanceColorRules", g->enhance.colorRules);
-  readBool("enhanceWatermark", g->enhance.removeWatermark);
-  readBool("enhanceDenoiseSharpen", g->enhance.denoiseSharpen);
+  bool legacyDenoiseSharpen = false;
+  readBool("enhanceDenoiseSharpen", legacyDenoiseSharpen);
+  if (legacyDenoiseSharpen) {
+    g->enhance.normalizeScan = true;
+    g->enhance.denoiseSpeckle = true;
+    g->enhance.boostFadedInk = true;
+    g->enhance.sharpenBlurry = true;
+  }
+  for (int i = 0; i < kEnhanceItemCount; ++i) {
+    readBool(kEnhanceItems[i].settingKey, g->enhance.*(kEnhanceItems[i].field));
+  }
   int v = 0;
   if (readInt("preprocessMode", v)) {
     if (v == static_cast<int>(tr::PreprocessMode::Manual)) {
@@ -8575,12 +8624,19 @@ void saveHotkeySettings() {
       {"autoCopyTsvBackground", g->autoCopyTsvBackground},
       {"autoRecognize", g->autoRecognize},
       {"enhanceCropMargins", g->enhance.cropMargins},
-      {"enhanceInvertDarkMode", g->enhance.invertDarkMode},
+      {"enhanceStripWindowChrome", g->enhance.stripWindowChrome},
+      {"enhanceCropTableRoi", g->enhance.cropTableRoi},
+      {"enhanceDewarpPerspective", g->enhance.dewarpPerspective},
       {"enhanceDeskew", g->enhance.deskew},
+      {"enhanceInvertDarkMode", g->enhance.invertDarkMode},
+      {"enhanceWatermark", g->enhance.removeWatermark},
+      {"enhanceRedStamp", g->enhance.removeRedStamp},
+      {"enhanceNormalizeScan", g->enhance.normalizeScan},
+      {"enhanceDenoiseSpeckle", g->enhance.denoiseSpeckle},
+      {"enhanceBoostFadedInk", g->enhance.boostFadedInk},
+      {"enhanceSharpenBlurry", g->enhance.sharpenBlurry},
       {"enhanceRefineLowConf", g->enhance.refineLowConf},
       {"enhanceColorRules", g->enhance.colorRules},
-      {"enhanceWatermark", g->enhance.removeWatermark},
-      {"enhanceDenoiseSharpen", g->enhance.denoiseSharpen},
       {"preprocessMode", static_cast<int>(g->enhance.mode)},
       {"xlsxSmartTypes", g->xlsxSmartTypes},
       {"xlsxVisualStyle", g->xlsxVisualStyle},
@@ -10238,13 +10294,14 @@ void onSelectComboItem(int comboIdx, int item) {
     if (dir == L"scan") {
       g->enhance = tr::EnhanceOptions::forPreset(tr::PreprocessMode::ScanPhoto, keepOrient);
       g->enhance.mode = tr::PreprocessMode::Manual;
-      setInfoBar(InfoSeverity::Info,
-                 L"已套用模板「扫描 / 拍照」（去留白 + 纠偏 + 二次精识），可直接点下方选项微调。");
+      setInfoBar(
+          InfoSeverity::Info,
+          L"已套用模板「扫描 / 拍照」（去留白 + 透视矫正 + 轻微纠偏 + 阴影匀光 + 去噪/褪色/锐化 + 二次精识），可直接微调。");
     } else if (dir == L"interference") {
       g->enhance = tr::EnhanceOptions::forPreset(tr::PreprocessMode::Interference, keepOrient);
       g->enhance.mode = tr::PreprocessMode::Manual;
       setInfoBar(InfoSeverity::Info,
-                 L"已套用模板「水印 / 红章」（去留白 + 去水印 + 二次精识），可直接点下方选项微调。");
+                 L"已套用模板「水印 / 红章」（去留白 + 去水印 + 去红章 + 二次精识），可直接点下方选项微调。");
     } else if (dir == L"dark") {
       g->enhance = tr::EnhanceOptions::forPreset(tr::PreprocessMode::DarkColor, keepOrient);
       g->enhance.mode = tr::PreprocessMode::Manual;
@@ -10253,12 +10310,13 @@ void onSelectComboItem(int comboIdx, int item) {
     } else if (dir == L"low_quality") {
       g->enhance = tr::EnhanceOptions::forPreset(tr::PreprocessMode::LowQuality, keepOrient);
       g->enhance.mode = tr::PreprocessMode::Manual;
-      setInfoBar(InfoSeverity::Info,
-                 L"已套用模板「低质 / 模糊」（去噪点 + 褪色提对比 + 模糊锐化 + 纠偏 + 二次精识），可直接点下方选项微调。");
+      setInfoBar(
+          InfoSeverity::Info,
+          L"已套用模板「低质 / 模糊」（去留白 + 轻微纠偏 + 阴影匀光 + 去噪点 + 褪色增强 + 模糊锐化 + 二次精识），可直接微调。");
     } else if (dir == L"all") {
       g->enhance = tr::EnhanceOptions::allEnabled();
       g->enhance.autoOrient = keepOrient;
-      setInfoBar(InfoSeverity::Info, L"已勾选全部 6 项图像增强开关，可直接点下方选项微调。");
+      setInfoBar(InfoSeverity::Info, L"已勾选全部 14 项图像增强开关，可直接点下方选项微调。");
     } else if (dir == L"none") {
       g->enhance = tr::EnhanceOptions{};
       g->enhance.autoOrient = keepOrient;
@@ -11171,18 +11229,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
           } else if (b == kSetHitResetAll) {
             resetCurrentSettingsTab();
-          } else if (b == kSetHitEnhanceCrop) {
-            toggleEnhanceOption(g->enhance.cropMargins);
-          } else if (b == kSetHitEnhanceInvert) {
-            toggleEnhanceOption(g->enhance.invertDarkMode);
-          } else if (b == kSetHitEnhanceDeskew) {
-            toggleEnhanceOption(g->enhance.deskew);
-          } else if (b == kSetHitEnhanceRefine) {
-            toggleEnhanceOption(g->enhance.refineLowConf);
-          } else if (b == kSetHitEnhanceColorRules) {
-            toggleEnhanceOption(g->enhance.colorRules);
-          } else if (b == kSetHitEnhanceWatermark) {
-            toggleEnhanceOption(g->enhance.removeWatermark);
+          } else if (b >= kSetHitEnhanceBase && b < kSetHitEnhanceBase + kEnhanceItemCount) {
+            toggleEnhanceOption(g->enhance.*(kEnhanceItems[b - kSetHitEnhanceBase].field));
           } else if (b == kSetHitPdfTextLayer) {
             g->pdfOpts.textLayer = !g->pdfOpts.textLayer;
             saveHotkeySettings();
@@ -11282,7 +11330,27 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_MOUSEWHEEL: {
-      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
+      if (g->settingsOpen) {
+        if (g->settingsTab == kSettingsTabEnhance && g->settingsEnhanceMaxScrollY > 0.5f) {
+          POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+          ScreenToClient(hwnd, &pt);
+          D2D1_POINT_2F dp = clientPxToDip(pt);
+          if (ptInRect(g->settingsEnhanceViewport, dp.x, dp.y)) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float step = (delta > 0 ? -1.0f : 1.0f) * 56.0f;
+            float next =
+                std::clamp(g->settingsEnhanceScrollY + step, 0.0f, g->settingsEnhanceMaxScrollY);
+            if (next != g->settingsEnhanceScrollY) {
+              g->settingsEnhanceScrollY = next;
+              layoutModals();
+              g->settingsHot = hitSettingsElement(dp.x, dp.y);
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+          }
+        }
+        return 0;
+      }
+      if (g->closeDialogOpen || g->updateDialogOpen || g->inputModal.open)
         return 0;
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       ScreenToClient(hwnd, &pt);

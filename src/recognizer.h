@@ -199,13 +199,24 @@ inline bool parsePreprocessMode(const std::string& raw, PreprocessMode& out) {
 // Granular opt-in capture enhancements. Every flag defaults to false so ordinary
 // screenshots match the Golden Test baseline bit-for-bit.
 struct EnhanceOptions {
-  bool cropMargins = false;     // crop wide solid borders (>= 8% width or height)
-  bool invertDarkMode = false;  // detect dark-mode tables and invert to light background
-  bool deskew = false;          // correct small rotation angles (0.6..15 deg) via Hough lines
-  bool refineLowConf = false;   // sharpen + bicubic re-recognition for low-confidence (< 0.85) boxes
-  bool colorRules = false;      // detect colored / low-contrast table grid lines
-  bool removeWatermark = false; // erase large translucent watermarks before recognition
-  bool denoiseSharpen = false;  // speckle denoise + faded-ink boost + blur sharpen for low-quality captures
+  // 裁切与几何校正
+  bool cropMargins = false;        // crop wide solid borders (>= 8% width or height)
+  bool stripWindowChrome = false;  // strip dark top browser/PDF-viewer window toolbar
+  bool cropTableRoi = false;       // crop single closed bordered table from cluttered page
+  bool dewarpPerspective = false;  // 4-point homography dewarp for angled table photos
+  bool deskew = false;             // correct small rotation angles (0.6..15 deg) via Hough lines
+  // 干扰与色彩清理
+  bool invertDarkMode = false;     // detect dark-mode tables and invert to light background
+  bool removeWatermark = false;    // erase diagonal & large translucent watermarks before recognition
+  bool removeRedStamp = false;     // erase red circular official seals & bank stamps
+  // 画质与扫描修复
+  bool normalizeScan = false;      // normalize uneven paper illumination & shadows
+  bool denoiseSpeckle = false;     // selective 3x3 impulse denoiser for salt-and-pepper noise
+  bool boostFadedInk = false;      // contrast stretch for faded thermal/photocopy ink
+  bool sharpenBlurry = false;      // unsharp mask for defocused/blurry captures
+  // 识别与网格增强
+  bool refineLowConf = false;      // sharpen + bicubic re-recognition for low-confidence (< 0.85) boxes
+  bool colorRules = false;         // detect colored / low-contrast table grid lines
   // Automatic whole-page rotation (0/90/180/270) before the self pipeline. On by default
   // but strongly guarded: upright pages are detected as 0 and are left byte-for-byte
   // unchanged, so Golden parity holds. Kept OUT of any() so it never triggers the
@@ -216,30 +227,50 @@ struct EnhanceOptions {
   PreprocessMode mode = PreprocessMode::Manual;
 
   bool any() const {
-    return cropMargins || invertDarkMode || deskew || refineLowConf || colorRules ||
-           removeWatermark || denoiseSharpen;
+    return cropMargins || stripWindowChrome || cropTableRoi || dewarpPerspective || deskew ||
+           invertDarkMode || removeWatermark || removeRedStamp || normalizeScan ||
+           denoiseSpeckle || boostFadedInk || sharpenBlurry || refineLowConf || colorRules;
   }
   bool hasActiveModeOrFlags() const {
     return mode != PreprocessMode::Manual || any();
   }
   bool all() const {
-    return cropMargins && invertDarkMode && deskew && refineLowConf && colorRules &&
-           removeWatermark && denoiseSharpen;
+    return cropMargins && stripWindowChrome && cropTableRoi && dewarpPerspective && deskew &&
+           invertDarkMode && removeWatermark && removeRedStamp && normalizeScan &&
+           denoiseSpeckle && boostFadedInk && sharpenBlurry && refineLowConf && colorRules;
   }
   int enabledCount() const {
-    return (cropMargins ? 1 : 0) + (invertDarkMode ? 1 : 0) + (deskew ? 1 : 0) +
-           (refineLowConf ? 1 : 0) + (colorRules ? 1 : 0) + (removeWatermark ? 1 : 0) +
-           (denoiseSharpen ? 1 : 0);
+    return (cropMargins ? 1 : 0) + (stripWindowChrome ? 1 : 0) + (cropTableRoi ? 1 : 0) +
+           (dewarpPerspective ? 1 : 0) + (deskew ? 1 : 0) + (invertDarkMode ? 1 : 0) +
+           (removeWatermark ? 1 : 0) + (removeRedStamp ? 1 : 0) + (normalizeScan ? 1 : 0) +
+           (denoiseSpeckle ? 1 : 0) + (boostFadedInk ? 1 : 0) + (sharpenBlurry ? 1 : 0) +
+           (refineLowConf ? 1 : 0) + (colorRules ? 1 : 0);
+  }
+  bool sameFlags(const EnhanceOptions& o) const {
+    return cropMargins == o.cropMargins && stripWindowChrome == o.stripWindowChrome &&
+           cropTableRoi == o.cropTableRoi && dewarpPerspective == o.dewarpPerspective &&
+           deskew == o.deskew && invertDarkMode == o.invertDarkMode &&
+           removeWatermark == o.removeWatermark && removeRedStamp == o.removeRedStamp &&
+           normalizeScan == o.normalizeScan && denoiseSpeckle == o.denoiseSpeckle &&
+           boostFadedInk == o.boostFadedInk && sharpenBlurry == o.sharpenBlurry &&
+           refineLowConf == o.refineLowConf && colorRules == o.colorRules;
   }
   static EnhanceOptions allEnabled() {
     EnhanceOptions o;
     o.cropMargins = true;
-    o.invertDarkMode = true;
+    o.stripWindowChrome = true;
+    o.cropTableRoi = true;
+    o.dewarpPerspective = true;
     o.deskew = true;
+    o.invertDarkMode = true;
+    o.removeWatermark = true;
+    o.removeRedStamp = true;
+    o.normalizeScan = true;
+    o.denoiseSpeckle = true;
+    o.boostFadedInk = true;
+    o.sharpenBlurry = true;
     o.refineLowConf = true;
     o.colorRules = true;
-    o.removeWatermark = true;
-    o.denoiseSharpen = true;
     o.mode = PreprocessMode::Manual;
     return o;
   }
@@ -253,12 +284,18 @@ struct EnhanceOptions {
         break;
       case PreprocessMode::ScanPhoto:
         o.cropMargins = true;
+        o.dewarpPerspective = true;
         o.deskew = true;
+        o.normalizeScan = true;
+        o.denoiseSpeckle = true;
+        o.boostFadedInk = true;
+        o.sharpenBlurry = true;
         o.refineLowConf = true;
         break;
       case PreprocessMode::Interference:
         o.cropMargins = true;
         o.removeWatermark = true;
+        o.removeRedStamp = true;
         o.refineLowConf = true;
         break;
       case PreprocessMode::DarkColor:
@@ -270,7 +307,10 @@ struct EnhanceOptions {
       case PreprocessMode::LowQuality:
         o.cropMargins = true;
         o.deskew = true;
-        o.denoiseSharpen = true;
+        o.normalizeScan = true;
+        o.denoiseSpeckle = true;
+        o.boostFadedInk = true;
+        o.sharpenBlurry = true;
         o.refineLowConf = true;
         break;
       case PreprocessMode::Auto:
@@ -282,11 +322,7 @@ struct EnhanceOptions {
   }
 
   bool operator==(const EnhanceOptions& o) const {
-    return cropMargins == o.cropMargins && invertDarkMode == o.invertDarkMode &&
-           deskew == o.deskew && refineLowConf == o.refineLowConf &&
-           colorRules == o.colorRules && removeWatermark == o.removeWatermark &&
-           denoiseSharpen == o.denoiseSharpen && autoOrient == o.autoOrient &&
-           mode == o.mode;
+    return sameFlags(o) && autoOrient == o.autoOrient && mode == o.mode;
   }
   bool operator!=(const EnhanceOptions& o) const { return !(*this == o); }
 };

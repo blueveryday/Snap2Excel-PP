@@ -76,12 +76,25 @@ Args parseArgs(int argc, char** argv) {
     else if (s == "--styled") a.styled = true;
     else if (s == "--enhance") a.enhance = tr::EnhanceOptions::allEnabled();
     else if (s == "--enhance-crop") a.enhance.cropMargins = true;
-    else if (s == "--enhance-invert") a.enhance.invertDarkMode = true;
+    else if (s == "--enhance-chrome") a.enhance.stripWindowChrome = true;
+    else if (s == "--enhance-table-roi") a.enhance.cropTableRoi = true;
+    else if (s == "--enhance-dewarp") a.enhance.dewarpPerspective = true;
     else if (s == "--enhance-deskew") a.enhance.deskew = true;
+    else if (s == "--enhance-invert") a.enhance.invertDarkMode = true;
+    else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
+    else if (s == "--enhance-red-stamp") a.enhance.removeRedStamp = true;
+    else if (s == "--enhance-normalize") a.enhance.normalizeScan = true;
+    else if (s == "--enhance-denoise") a.enhance.denoiseSpeckle = true;
+    else if (s == "--enhance-faded") a.enhance.boostFadedInk = true;
+    else if (s == "--enhance-sharpen") a.enhance.sharpenBlurry = true;
     else if (s == "--enhance-refine") a.enhance.refineLowConf = true;
     else if (s == "--enhance-color-rules") a.enhance.colorRules = true;
-    else if (s == "--enhance-watermark") a.enhance.removeWatermark = true;
-    else if (s == "--enhance-low-quality") a.enhance.denoiseSharpen = true;
+    else if (s == "--enhance-low-quality") {
+      a.enhance.normalizeScan = true;
+      a.enhance.denoiseSpeckle = true;
+      a.enhance.boostFadedInk = true;
+      a.enhance.sharpenBlurry = true;
+    }
     else if (s == "--preprocess-mode" && i + 1 < argc) a.preprocessMode = argv[++i];
     else if (s == "--auto-orient") a.enhance.autoOrient = true;
     else if (s == "--no-auto-orient") a.enhance.autoOrient = false;
