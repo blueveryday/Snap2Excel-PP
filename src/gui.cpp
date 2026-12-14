@@ -2969,7 +2969,7 @@ void syncControlStates() {
   }
   setState(kCtrlAdvancedToggle, true, showSidebar);
   if (Ctrl* adv = findCtrl(kCtrlAdvancedToggle)) {
-    adv->label = g->advancedExpanded ? L"收起高级参数  ▴" : L"高级参数  ▾";
+    adv->label = g->advancedExpanded ? L"收起高级参数" : L"高级参数";
     adv->checked = g->advancedExpanded;
   }
   setState(kCtrlComboAlgorithm, !g->busy && !tencent, showAdv && !tencent);
@@ -3228,7 +3228,7 @@ void layoutUI() {
     const float cardTop = titleH + 10.0f;
     const float innerX = sx + 12.0f;
     const float innerW = sw - 24.0f;
-    float cy = cardTop + 34.0f;
+    float cy = cardTop + 44.0f;
 
     auto placeCombo = [&](int id) {
       cy += 17.0f;
@@ -3361,7 +3361,7 @@ void layoutUI() {
     const float cardBottom = std::min(naturalCardBottom, maxCardBottom);
     g->layout.modelCard = D2D1::RectF(sx, cardTop, sx + sw, cardBottom);
     g->layout.modelCardViewport = D2D1::RectF(
-        sx + 1.0f, cardTop + 33.0f, sx + sw - 1.0f, std::max(cardTop + 33.0f, cardBottom - 2.0f));
+        sx + 1.0f, cardTop + 43.0f, sx + sw - 1.0f, std::max(cardTop + 43.0f, cardBottom - 2.0f));
     g->sidebarMaxScrollY = std::max(0.0f, naturalCardBottom - cardBottom);
     g->sidebarScrollY = std::clamp(g->sidebarScrollY, 0.0f, g->sidebarMaxScrollY);
     if (g->sidebarScrollY > 0.0f) {
@@ -3916,14 +3916,17 @@ void layoutUI() {
       tx -= 36.0f;
     }
     if (g->tables.size() > 1) {
-      const float bw = 26.0f, gap = 4.0f;
+      std::wstring tblLbl = L"表 " + std::to_wstring(g->activeTable + 1) + L"/" +
+                            std::to_wstring(g->tables.size());
+      const float lblW = std::max(44.0f, textWidth(tblLbl, g->fmtMicro) + 12.0f);
+      const float bw = 24.0f;
       const float midY = ry + cardHdrH * 0.5f;
       if (Ctrl* next = findCtrl(kCtrlTableNext)) {
-        next->rect = D2D1::RectF(tx - bw, midY - 13.0f, tx, midY + 13.0f);
-        tx -= bw + gap;
+        next->rect = D2D1::RectF(tx - bw, midY - 12.0f, tx, midY + 12.0f);
       }
       if (Ctrl* prev = findCtrl(kCtrlTablePrev)) {
-        prev->rect = D2D1::RectF(tx - bw, midY - 13.0f, tx, midY + 13.0f);
+        const float prevR = tx - bw - lblW;
+        prev->rect = D2D1::RectF(prevR - bw, midY - 12.0f, prevR, midY + 12.0f);
       }
     }
   }
@@ -6359,12 +6362,13 @@ void paintSidebarSurface() {
   if (mc.right <= mc.left || mc.bottom <= mc.top) return;
   fillRound(mc, kRadiusCard, g->theme.cardFill);
   strokeRound(mc, kRadiusCard, 1.0f, g->theme.cardStroke);
+  const float hdrH = 42.0f;
   drawText(L"快捷设置", g->fmtSection,
-           D2D1::RectF(mc.left + 12.0f, mc.top + 7.0f, mc.right - 12.0f, mc.top + 30.0f),
+           D2D1::RectF(mc.left + 14.0f, mc.top, mc.right - 14.0f, mc.top + hdrH),
            g->theme.textPrimary);
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(mc.left + 12.0f, mc.top + 32.0f),
-                  D2D1::Point2F(mc.right - 12.0f, mc.top + 32.0f), g->brush, 1.0f);
+  g->dc->DrawLine(D2D1::Point2F(mc.left + 1.0f, mc.top + hdrH),
+                  D2D1::Point2F(mc.right - 1.0f, mc.top + hdrH), g->brush, 1.0f);
   if (vp.bottom > vp.top) {
     g->dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if (g->layout.quickModeHint.bottom > vp.top && g->layout.quickModeHint.top < vp.bottom) {
@@ -6393,22 +6397,18 @@ void paintInfoBar() {
   if (!g->infoBar.visible()) return;
   const D2D1_RECT_F& r = g->layout.infoBar;
   D2D1_COLOR_F bg = g->theme.infoBg, acc = g->theme.infoAccent;
-  const wchar_t* glyph = L"i";
   switch (g->infoBar.severity) {
     case InfoSeverity::Warning:
       bg = g->theme.warnBg;
       acc = g->theme.warnAccent;
-      glyph = L"!";
       break;
     case InfoSeverity::Success:
       bg = g->theme.successBg;
       acc = g->theme.successAccent;
-      glyph = L"✓";
       break;
     case InfoSeverity::Error:
       bg = g->theme.errorBg;
       acc = g->theme.errorAccent;
-      glyph = L"✕";
       break;
     default:
       break;
@@ -6417,14 +6417,38 @@ void paintInfoBar() {
   fillRound(r, kRadiusInfoBar, bg);
   strokeRound(r, kRadiusInfoBar, 1.0f, g->theme.cardStroke);
 
-  float cy = (r.top + r.bottom) * 0.5f;
-  float cx = r.left + 20.0f;
+  const float cy = (r.top + r.bottom) * 0.5f;
+  const float cx = r.left + 20.0f;
   setBrush(acc);
   g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 8.5f, 8.5f), g->brush);
-  D2D1_COLOR_F glyphCol = (g->dark && g->infoBar.severity != InfoSeverity::Error)
-                              ? rgba(20, 20, 20)
-                              : rgba(255, 255, 255);
-  drawText(glyph, g->fmtMicro, D2D1::RectF(cx - 8.0f, cy - 8.0f, cx + 8.0f, cy + 8.0f), glyphCol);
+  const D2D1_COLOR_F glyphCol = (g->dark && g->infoBar.severity != InfoSeverity::Error)
+                                    ? rgba(20, 20, 20)
+                                    : rgba(255, 255, 255);
+  setBrush(glyphCol);
+  switch (g->infoBar.severity) {
+    case InfoSeverity::Success:
+      g->dc->DrawLine(D2D1::Point2F(cx - 3.4f, cy + 0.2f), D2D1::Point2F(cx - 1.0f, cy + 2.7f),
+                      g->brush, 1.5f, g->roundStroke);
+      g->dc->DrawLine(D2D1::Point2F(cx - 1.0f, cy + 2.7f), D2D1::Point2F(cx + 3.6f, cy - 2.6f),
+                      g->brush, 1.5f, g->roundStroke);
+      break;
+    case InfoSeverity::Error:
+      g->dc->DrawLine(D2D1::Point2F(cx - 2.9f, cy - 2.9f), D2D1::Point2F(cx + 2.9f, cy + 2.9f),
+                      g->brush, 1.5f, g->roundStroke);
+      g->dc->DrawLine(D2D1::Point2F(cx + 2.9f, cy - 2.9f), D2D1::Point2F(cx - 2.9f, cy + 2.9f),
+                      g->brush, 1.5f, g->roundStroke);
+      break;
+    case InfoSeverity::Warning:
+      g->dc->DrawLine(D2D1::Point2F(cx, cy - 3.6f), D2D1::Point2F(cx, cy + 0.6f), g->brush, 1.6f,
+                      g->roundStroke);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 3.2f), 1.0f, 1.0f), g->brush);
+      break;
+    default:
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 3.2f), 1.0f, 1.0f), g->brush);
+      g->dc->DrawLine(D2D1::Point2F(cx, cy - 0.6f), D2D1::Point2F(cx, cy + 3.6f), g->brush, 1.55f,
+                      g->roundStroke);
+      break;
+  }
 
   // Error messages get a copy button, so keep the text clear of it.
   const float textRight =
@@ -7405,6 +7429,10 @@ void zoomTableAt(float targetScale, float anchorX, float anchorY) {
   g->scrollY = std::clamp(contentY * ratio - localY, 0.0f, g->maxScrollY);
 }
 
+float paintKeycapRow(const std::vector<std::wstring>& keys, float startX, float midY,
+                     float maxRight, bool accentStyle, bool dimmed);
+std::vector<std::wstring> hotkeyTokens(UINT mods, UINT vk);
+
 void paintTableCard() {
   const D2D1_RECT_F& card = g->layout.tableCard;
   const D2D1_RECT_F& hdr = g->layout.tableHeader;
@@ -7442,10 +7470,7 @@ void paintTableCard() {
     }
     if (g->tables.size() > 1) {
       if (Ctrl* prev = findCtrl(kCtrlTablePrev); prev && prev->visible) {
-        std::wstring label = L"第 " + std::to_wstring(g->activeTable + 1) + L"/" +
-                             std::to_wstring(g->tables.size()) + L" 张";
-        const float lw = textWidth(label, g->fmtMicro) + 12.0f;
-        toolbarLeft = std::min(toolbarLeft, prev->rect.left - lw - 4.0f);
+        toolbarLeft = std::min(toolbarLeft, prev->rect.left - 10.0f);
       }
     }
 
@@ -7519,13 +7544,18 @@ void paintTableCard() {
   }
 
   if (g->tables.size() > 1) {
-    if (Ctrl* prev = findCtrl(kCtrlTablePrev)) {
-      std::wstring label = L"第 " + std::to_wstring(g->activeTable + 1) + L"/" +
-                           std::to_wstring(g->tables.size()) + L" 张";
-      const float w = textWidth(label, g->fmtMicro) + 8.0f;
+    Ctrl* prev = findCtrl(kCtrlTablePrev);
+    Ctrl* next = findCtrl(kCtrlTableNext);
+    if (prev && next && prev->visible && next->visible) {
+      const D2D1_RECT_F pill =
+          D2D1::RectF(prev->rect.left - 2.0f, midY - 13.0f, next->rect.right + 2.0f, midY + 13.0f);
+      fillRound(pill, kRadiusCtrl, g->theme.cardFillSecondary);
+      strokeRound(pill, kRadiusCtrl, 1.0f, g->theme.ctrlStroke);
+      std::wstring label = L"表 " + std::to_wstring(g->activeTable + 1) + L"/" +
+                           std::to_wstring(g->tables.size());
       drawText(label, g->fmtMicro,
-               D2D1::RectF(prev->rect.left - w, hdr.top, prev->rect.left - 4.0f, hdr.bottom),
-               g->theme.textSecondary);
+               D2D1::RectF(prev->rect.right, midY - 12.0f, next->rect.left, midY + 12.0f),
+               g->theme.textPrimary);
     }
   }
 
@@ -7552,32 +7582,51 @@ void paintTableCard() {
                D2D1::RectF(rc.left + 12.0f, bcy + 1.0f, rc.right - 12.0f, bcy + 20.0f),
                g->theme.textTertiary);
     } else {
-      const float cardW = std::min(316.0f, std::max(200.0f, bw - 32.0f));
-      D2D1_RECT_F rc = D2D1::RectF(bcx - cardW * 0.5f, bcy - 96.0f, bcx + cardW * 0.5f, bcy + 96.0f);
+      const bool hasGlobalHk = !g->shortcuts[kScGlobalClipboard].empty();
+      const float cardW = std::min(324.0f, std::max(210.0f, bw - 32.0f));
+      const float cardH = hasGlobalHk ? 204.0f : 162.0f;
+      D2D1_RECT_F rc = D2D1::RectF(bcx - cardW * 0.5f, bcy - cardH * 0.5f,
+                                   bcx + cardW * 0.5f, bcy + cardH * 0.5f);
       fillRound(rc, 12.0f, g->theme.cardFillSecondary);
       strokeRound(rc, 12.0f, 1.0f, g->theme.cardStroke);
       drawText(L"三步把图片 / PDF 转为 Excel", g->fmtBodyStrong,
-               D2D1::RectF(rc.left + 18.0f, rc.top + 18.0f, rc.right - 18.0f, rc.top + 40.0f),
+               D2D1::RectF(rc.left + 18.0f, rc.top + 16.0f, rc.right - 18.0f, rc.top + 38.0f),
                g->theme.textPrimary);
+      const wchar_t* stepNums[3] = {L"1", L"2", L"3"};
       const wchar_t* steps[3] = {
-          L"① 拖入文件，或按 Ctrl+V 粘贴截图",
-          L"② 点击「开始识别」（或开启自动识别）",
-          L"③ 一键复制表格、导出 Excel 或写入 WPS",
+          L"拖入文件，或按 Ctrl+V 粘贴截图",
+          L"点击「开始识别」（或开启自动识别）",
+          L"一键复制表格、导出 Excel 或写入 WPS",
       };
       for (int i = 0; i < 3; ++i) {
-        float sy = rc.top + 52.0f + i * 32.0f;
+        const float sy = rc.top + 49.0f + i * 32.0f;
+        const float mid = sy + 12.0f;
+        const D2D1_RECT_F numBadge = D2D1::RectF(rc.left + 18.0f, mid - 9.5f,
+                                                 rc.left + 37.0f, mid + 9.5f);
+        fillRound(numBadge, 9.5f, g->theme.accentSubtle);
+        drawText(stepNums[i], g->fmtMicro, numBadge, g->theme.accent);
         drawText(steps[i], g->fmtBody,
-                 D2D1::RectF(rc.left + 18.0f, sy, rc.right - 18.0f, sy + 24.0f),
+                 D2D1::RectF(rc.left + 45.0f, sy, rc.right - 16.0f, sy + 24.0f),
                  g->theme.textSecondary);
       }
-      if (!g->shortcuts[kScGlobalClipboard].empty()) {
-        std::wstring hk =
-            L"任意软件中按 " +
-            hotkeyToString(g->shortcuts[kScGlobalClipboard].mods, g->shortcuts[kScGlobalClipboard].vk) +
-            L" 直接识别剪贴板";
-        drawText(hk, g->fmtCaption,
-                 D2D1::RectF(rc.left + 18.0f, rc.bottom - 34.0f, rc.right - 18.0f, rc.bottom - 12.0f),
-                 g->theme.accent);
+      if (hasGlobalHk) {
+        const float divY = rc.bottom - 44.0f;
+        setBrush(g->theme.divider);
+        g->dc->DrawLine(D2D1::Point2F(rc.left + 16.0f, divY),
+                        D2D1::Point2F(rc.right - 16.0f, divY), g->brush, 1.0f);
+        const float hkMidY = (divY + rc.bottom) * 0.5f;
+        const std::wstring prefix = L"全局按";
+        const float pw = textWidth(prefix, g->fmtCaption);
+        drawText(prefix, g->fmtCaption,
+                 D2D1::RectF(rc.left + 18.0f, divY, rc.left + 20.0f + pw, rc.bottom),
+                 g->theme.textTertiary);
+        std::vector<std::wstring> tokens = hotkeyTokens(
+            g->shortcuts[kScGlobalClipboard].mods, g->shortcuts[kScGlobalClipboard].vk);
+        float endX = paintKeycapRow(tokens, rc.left + 24.0f + pw, hkMidY, rc.right - 88.0f,
+                                    false, false);
+        drawText(L"识别剪贴板", g->fmtCaption,
+                 D2D1::RectF(endX + 6.0f, divY, rc.right - 14.0f, rc.bottom),
+                 g->theme.textTertiary);
       }
     }
     return;
@@ -7812,8 +7861,11 @@ void paintTableCard() {
   // 6) Contextual Result Action Bar docked at the bottom of the Result Card
   const D2D1_RECT_F& ftr = g->layout.tableFooter;
   if (ftr.bottom > ftr.top) {
-    setBrush(g->theme.cardFillSecondary);
-    g->dc->FillRectangle(ftr, g->brush);
+    // Clip to ftr and draw a rounded rect extended upward so only the bottom corners match tableCard.
+    g->dc->PushAxisAlignedClip(ftr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    fillRound(D2D1::RectF(ftr.left, ftr.top - kRadiusCard, ftr.right, ftr.bottom),
+              kRadiusCard - 1.0f, g->theme.cardFillSecondary);
+    g->dc->PopAxisAlignedClip();
     setBrush(g->theme.divider);
     g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, ftr.top),
                     D2D1::Point2F(card.right - 1.0f, ftr.top), g->brush, 1.0f);
@@ -8027,6 +8079,32 @@ void paintControls() {
     D2D1_COLOR_F fg = c.enabled ? g->theme.textPrimary : g->theme.textDisabled;
     bool drawStroke = true;
     bool drawBottomBevel = false;
+
+    if (c.id == kCtrlAdvancedToggle) {
+      D2D1_COLOR_F rowBg =
+          c.down ? g->theme.subtlePressed
+                 : lerpColor(c.checked ? g->theme.cardFillSecondary : D2D1::ColorF(0, 0, 0, 0),
+                             g->theme.subtleHover, c.hoverAnim);
+      if (rowBg.a > 0.005f) fillRound(r, kRadiusCtrl, rowBg);
+      strokeRound(r, kRadiusCtrl, 1.0f,
+                  (c.checked || c.hot) ? g->theme.ctrlStroke : g->theme.divider);
+      const D2D1_COLOR_F lblCol =
+          c.hot ? g->theme.textPrimary : (c.checked ? g->theme.accent : g->theme.textSecondary);
+      drawText(c.label, g->fmtCaption,
+               D2D1::RectF(r.left + 10.0f, r.top, r.right - 26.0f, r.bottom), lblCol);
+      const float chX = r.right - 15.0f;
+      const float chY = (r.top + r.bottom) * 0.5f;
+      if (c.checked) {
+        setBrush(lblCol);
+        g->dc->DrawLine(D2D1::Point2F(chX - 3.8f, chY + 2.0f),
+                        D2D1::Point2F(chX, chY - 2.0f), g->brush, 1.3f, g->roundStroke);
+        g->dc->DrawLine(D2D1::Point2F(chX, chY - 2.0f),
+                        D2D1::Point2F(chX + 3.8f, chY + 2.0f), g->brush, 1.3f, g->roundStroke);
+      } else {
+        drawChevronDown(chX, chY, 9.0f, lblCol);
+      }
+      return;
+    }
 
     if (c.variant == BtnVariant::Accent) {
       if (c.enabled) {
@@ -8541,9 +8619,16 @@ void paintUpdateDialog() {
                          verCard.top + 48.0f),
              g->theme.textPrimary);
 
-    drawText(L"→", g->fmtDialogTitle,
-             D2D1::RectF(midX - 18.0f, verCard.top + 14.0f, midX + 18.0f, verCard.bottom - 14.0f),
-             g->theme.textTertiary);
+    {
+      const float arY = (verCard.top + verCard.bottom) * 0.5f;
+      setBrush(g->theme.textTertiary);
+      g->dc->DrawLine(D2D1::Point2F(midX - 6.5f, arY), D2D1::Point2F(midX + 6.0f, arY), g->brush,
+                      1.4f, g->roundStroke);
+      g->dc->DrawLine(D2D1::Point2F(midX + 2.2f, arY - 3.8f), D2D1::Point2F(midX + 6.2f, arY),
+                      g->brush, 1.4f, g->roundStroke);
+      g->dc->DrawLine(D2D1::Point2F(midX + 2.2f, arY + 3.8f), D2D1::Point2F(midX + 6.2f, arY),
+                      g->brush, 1.4f, g->roundStroke);
+    }
 
     const float rightColL = midX + 24.0f;
     drawText(g->updatePhase == UpdateDialogPhase::Ready ? L"已就绪版本" : L"最新版本",
@@ -8826,7 +8911,11 @@ void paintResultPopup() {
     setBrush(g->theme.successAccent);
     g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 8.5f, 8.5f), g->brush);
     const D2D1_COLOR_F checkCol = g->dark ? rgba(20, 20, 20) : rgba(255, 255, 255);
-    drawText(L"✓", g->fmtMicro, D2D1::RectF(cx - 8.0f, cy - 8.0f, cx + 8.0f, cy + 8.0f), checkCol);
+    setBrush(checkCol);
+    g->dc->DrawLine(D2D1::Point2F(cx - 3.4f, cy + 0.2f), D2D1::Point2F(cx - 1.0f, cy + 2.7f),
+                    g->brush, 1.5f, g->roundStroke);
+    g->dc->DrawLine(D2D1::Point2F(cx - 1.0f, cy + 2.7f), D2D1::Point2F(cx + 3.6f, cy - 2.6f),
+                    g->brush, 1.5f, g->roundStroke);
 
     const std::wstring summary = L"识别完成，共提取 " + std::to_wstring(g->grid.size()) +
                                  L" 行 × " + std::to_wstring(g->colWidths.size()) + L" 列。";
@@ -8849,8 +8938,8 @@ void paintResultPopup() {
                        card.top + 32.0f),
            g->theme.textTertiary);
   setBrush(g->theme.divider);
-  g->dc->DrawLine(D2D1::Point2F(card.left + 14.0f, card.top + 35.0f),
-                  D2D1::Point2F(card.right - 14.0f, card.top + 35.0f), g->brush, 1.0f);
+  g->dc->DrawLine(D2D1::Point2F(card.left + 1.0f, card.top + 35.0f),
+                  D2D1::Point2F(card.right - 1.0f, card.top + 35.0f), g->brush, 1.0f);
 
   for (int i = 0; i < kExportOptionCount; ++i) {
     const D2D1_RECT_F& r = g->popupOptionRects[i];
@@ -9397,23 +9486,39 @@ void paintTooltip() {
     return;
   if (g->hotCtrl < 0 || g->hotCtrl >= (int)g->controls.size()) return;
   const Ctrl& c = g->controls[g->hotCtrl];
-  if (!c.visible || c.tooltip.empty()) return;
+  if (!c.visible || c.tooltip.empty() || !g->dwrite || !g->fmtCaption) return;
 
-  const float tw = textWidth(c.tooltip, g->fmtCaption);
-  const float tipW = tw + 18.0f;
-  const float tipH = 26.0f;
-  float cx = (c.rect.left + c.rect.right) * 0.5f;
-  float left = std::clamp(cx - tipW * 0.5f, 8.0f, std::max(8.0f, g->clientDip.width - tipW - 8.0f));
+  const float padX = 10.0f;
+  const float padY = 6.0f;
+  const float maxTextW = std::min(320.0f, std::max(160.0f, g->clientDip.width - 16.0f - 2.0f * padX));
+  IDWriteTextLayout* layout = nullptr;
+  g->dwrite->CreateTextLayout(c.tooltip.c_str(), (UINT32)c.tooltip.size(), g->fmtCaption, maxTextW,
+                              240.0f, &layout);
+  if (!layout) return;
+  layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+  layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+  DWRITE_TEXT_METRICS tm{};
+  layout->GetMetrics(&tm);
+
+  const float tipW = std::ceil(std::min(maxTextW, tm.widthIncludingTrailingWhitespace)) + 2.0f * padX;
+  const float tipH = std::max(26.0f, std::ceil(tm.height) + 2.0f * padY);
+  const float cx = (c.rect.left + c.rect.right) * 0.5f;
+  const float left =
+      std::clamp(cx - tipW * 0.5f, 8.0f, std::max(8.0f, g->clientDip.width - tipW - 8.0f));
   float top = c.rect.bottom + 6.0f;
   if (top + tipH > g->clientDip.height - 8.0f) top = c.rect.top - tipH - 6.0f;
-  D2D1_RECT_F tr = D2D1::RectF(left, top, left + tipW, top + tipH);
+  top = std::max(8.0f, top);
+  const D2D1_RECT_F tr = D2D1::RectF(left, top, left + tipW, top + tipH);
 
   fillRound(D2D1::RectF(tr.left - 1.0f, tr.top + 2.0f, tr.right + 1.0f, tr.bottom + 3.0f), 7.0f,
-            rgba(0, 0, 0, g->dark ? 0.28f : 0.10f));
+            rgba(0, 0, 0, g->dark ? 0.30f : 0.12f));
   fillRound(tr, kRadiusCtrl, g->theme.flyoutFill);
   strokeRound(tr, kRadiusCtrl, 1.0f, g->theme.flyoutStroke);
-  drawText(c.tooltip, g->fmtCaption,
-           D2D1::RectF(tr.left + 9.0f, tr.top, tr.right - 9.0f, tr.bottom), g->theme.textPrimary);
+  setBrush(g->theme.textPrimary);
+  const float textY = tr.top + std::max(padY, (tipH - tm.height) * 0.5f);
+  g->dc->DrawTextLayout(D2D1::Point2F(tr.left + padX, textY), layout, g->brush);
+  release(layout);
 }
 
 void paint() {
