@@ -391,7 +391,7 @@ inline Tensor recPreprocessOne(const cv::Mat& bgr, const RecConfig& cfg,
 class DetModel {
  public:
   explicit DetModel(const std::string& dir, EngineOptions opt = EngineOptions{})
-      : eng_(dir, opt) {
+      : eng_(dir, opt), dir_(dir), opt_(opt) {
     YamlPtr y = loadYaml(dir + "/inference.yml");
     const auto& pp = y->at("PostProcess");
     cfg_.thresh = pp.has("thresh") ? pp.at("thresh").num() : 0.3;
@@ -402,9 +402,53 @@ class DetModel {
   }
   DetConfig& config() { return cfg_; }
 
-  std::vector<std::vector<cv::Point>> run(const cv::Mat& bgr, std::vector<double>* scores) {
+  std::vector<std::vector<cv::Point>> run(const cv::Mat& bgr, std::vector<double>* scores,
+                                          bool preferStaticGpu = false) {
     DetResizeResult rr;
     Tensor in = detPreprocess(bgr, cfg_, &rr);
+    const int rh = in.shape[2], rw = in.shape[3];
+
+    // For extreme-tall scrolling screenshots (many bounded bands), route bands <= 1728x2560
+    // through a single cached static [1,3,1728,2560] OpenVINO Intel GPU FP16 engine
+    // (~2.4s/band vs ~6-13s/band on CPU, max prob diff < 2e-4).
+    constexpr int kStaticH = 1728;
+    constexpr int kStaticW = 2560;
+    const bool canOvGpuStatic =
+        preferStaticGpu && !eng_.usingGpu() && rh <= kStaticH && rw <= kStaticW &&
+        (opt_.device == PaddleDevice::Gpu || opt_.device == PaddleDevice::Auto) &&
+        !ortCudaEpAvailable(opt_.gpuId) && openVinoGpuAvailable();
+    if (canOvGpuStatic) {
+      if (!gpuStaticEng_) {
+        EngineOptions gopt = opt_;
+        gopt.staticInputShape = {1, 3, kStaticH, kStaticW};
+        auto g = std::make_unique<Engine>(dir_, gopt);
+        if (g->usingGpu()) gpuStaticEng_ = std::move(g);
+      }
+      if (gpuStaticEng_ && gpuStaticEng_->usingGpu()) {
+        Tensor padded;
+        padded.shape = {1, 3, kStaticH, kStaticW};
+        const size_t dstPlane = (size_t)kStaticH * (size_t)kStaticW;
+        padded.data.resize(3 * dstPlane);
+        const size_t srcPlane = (size_t)rh * (size_t)rw;
+        for (int c = 0; c < 3; ++c) {
+          const float bgVal = (float)((1.0 - cfg_.mean[(size_t)c]) / cfg_.std_[(size_t)c]);
+          float* dstC = padded.data.data() + (size_t)c * dstPlane;
+          std::fill(dstC, dstC + dstPlane, bgVal);
+          const float* srcC = in.data.data() + (size_t)c * srcPlane;
+          for (int y = 0; y < rh; ++y) {
+            std::memcpy(dstC + (size_t)y * (size_t)kStaticW,
+                        srcC + (size_t)y * (size_t)rw,
+                        (size_t)rw * sizeof(float));
+          }
+        }
+        Tensor out;
+        gpuStaticEng_->runSingleInto(padded, out);
+        cv::Mat fullPred(out.shape[2], out.shape[3], CV_32FC1, out.data.data());
+        cv::Mat pred = fullPred(cv::Rect(0, 0, rw, rh)).clone();
+        return dbPostprocess(pred, cfg_, bgr.cols, bgr.rows, scores);
+      }
+    }
+
     Tensor out = eng_.runSingle(in);
     int oh = out.shape[2], ow = out.shape[3];
     // Wrap the output buffer instead of copying the whole probability map.
@@ -414,7 +458,10 @@ class DetModel {
 
  private:
   Engine eng_;
+  std::string dir_;
+  EngineOptions opt_;
   DetConfig cfg_;
+  std::unique_ptr<Engine> gpuStaticEng_;  // lazy static [1,3,1728,2560] Intel GPU FP16 engine
 };
 
 // CropByPolys::get_minarea_rect_crop + get_rotate_crop_image
@@ -717,22 +764,29 @@ class RecModel {
         (opt_.device == PaddleDevice::Gpu || opt_.device == PaddleDevice::Auto) &&
         !ortCudaEpAvailable(opt_.gpuId) && openVinoGpuAvailable();
     if (canOvGpuStatic && total >= 96) {
+      const int imgW = cfg_.imgW;
+      const int medW = imgW * 2;  // 640 px static bucket for medium-wide lines
       std::vector<int> stdIdx;
-      std::vector<int> wideIdx;
+      std::vector<int> medIdx;
+      std::vector<int> cpuIdx;
       stdIdx.reserve((size_t)total);
       for (int i = 0; i < total; ++i) {
         if (crops[(size_t)i].empty()) continue;
-        if (recPaddedWidth(crops[(size_t)i], cfg_) <= cfg_.imgW) {
+        const int pw = recPaddedWidth(crops[(size_t)i], cfg_);
+        if (pw <= imgW) {
           stdIdx.push_back(i);
+        } else if (pw <= medW) {
+          medIdx.push_back(i);
         } else {
-          wideIdx.push_back(i);
+          cpuIdx.push_back(i);
         }
       }
       if ((int)stdIdx.size() >= 96) {
         constexpr int kStaticBatch = 16;
+        constexpr int kMedBatch = 8;
         if (!gpuStaticEng_) {
           EngineOptions gopt = opt_;
-          gopt.staticInputShape = {kStaticBatch, cfg_.imgC, cfg_.imgH, cfg_.imgW};
+          gopt.staticInputShape = {kStaticBatch, cfg_.imgC, cfg_.imgH, imgW};
           auto g1 = std::make_unique<Engine>(dir_, gopt);
           if (g1->usingGpu()) {
             gpuStaticEng2_ = std::make_unique<Engine>(g1->clone());
@@ -740,13 +794,34 @@ class RecModel {
           }
         }
         if (gpuStaticEng_ && gpuStaticEng_->usingGpu()) {
-          const int nStd = (int)stdIdx.size();
-          const int nBatches = (nStd + kStaticBatch - 1) / kStaticBatch;
+          // Only spin up the 640px static GPU bucket when there are enough medium-wide crops
+          // to amortize warm load; otherwise fold them into the multi-worker CPU pool.
+          bool useGpu640 = false;
+          if ((int)medIdx.size() >= 32) {
+            if (!gpuStatic640Eng_) {
+              EngineOptions gopt640 = opt_;
+              gopt640.staticInputShape = {kMedBatch, cfg_.imgC, cfg_.imgH, medW};
+              auto g640 = std::make_unique<Engine>(dir_, gopt640);
+              if (g640->usingGpu()) {
+                gpuStatic640Eng2_ = std::make_unique<Engine>(g640->clone());
+                gpuStatic640Eng_ = std::move(g640);
+              }
+            }
+            useGpu640 = (gpuStatic640Eng_ && gpuStatic640Eng_->usingGpu());
+          }
+          if (!useGpu640 && !medIdx.empty()) {
+            cpuIdx.insert(cpuIdx.end(), medIdx.begin(), medIdx.end());
+            medIdx.clear();
+          }
+
           const int imgC = cfg_.imgC;
           const int imgH = cfg_.imgH;
-          const int imgW = cfg_.imgW;
-          const size_t plane = (size_t)imgH * (size_t)imgW;
-          const size_t sampleStride = (size_t)imgC * plane;
+
+          // Prepare multi-worker CPU clones up front so wide crops (> 640px, or small medIdx)
+          // run in parallel across all CPU workers concurrently with the GPU buckets.
+          const int nCpu = (int)cpuIdx.size();
+          const int cpuWorkers = nCpu > 0 ? std::min(nCpu, std::max(1, workers_)) : 0;
+          while ((int)clones_.size() < cpuWorkers - 1) clones_.push_back(eng_.clone());
 
           struct CvThreadsGuard {
             int prev = cv::getNumThreads();
@@ -754,71 +829,109 @@ class RecModel {
             ~CvThreadsGuard() { cv::setNumThreads(prev); }
           } cvGuard;
 
-          std::atomic<int> nextBatch{0};
           std::atomic<int> done{0};
           std::atomic<bool> aborted{false};
 
-          auto runGpuWorker = [&](Engine* ge) {
-            Tensor batchIn, batchOut, oneIn;
-            batchIn.shape = {kStaticBatch, imgC, imgH, imgW};
-            batchIn.data.resize((size_t)kStaticBatch * sampleStride);
-            cv::Mat resizedBuf;
-            for (;;) {
-              if (cancel && cancel->load()) {
-                aborted = true;
-                return;
-              }
-              const int bi = nextBatch.fetch_add(1);
-              if (bi >= nBatches) return;
-              const int start = bi * kStaticBatch;
-              const int bsz = std::min(kStaticBatch, nStd - start);
-              std::fill(batchIn.data.begin(), batchIn.data.end(), 0.0f);
-              for (int b = 0; b < bsz; ++b) {
-                const cv::Mat& crop = crops[(size_t)stdIdx[(size_t)(start + b)]];
-                recPreprocessOneInto(crop, cfg_, oneIn, resizedBuf);
-                const size_t copyN = std::min(sampleStride, oneIn.data.size());
-                std::memcpy(batchIn.data.data() + (size_t)b * sampleStride, oneIn.data.data(),
-                            copyN * sizeof(float));
-              }
-              ge->runSingleInto(batchIn, batchOut);
-              const int T = batchOut.shape[1];
-              const int C = batchOut.shape[2];
-              const size_t outStride = (size_t)T * (size_t)C;
-              for (int b = 0; b < bsz; ++b) {
-                const int origIdx = stdIdx[(size_t)(start + b)];
-                out[(size_t)origIdx] =
-                    decodeRow(batchOut.data.data() + (size_t)b * outStride, T, C);
-              }
-              const int d = done.fetch_add(bsz) + bsz;
-              if (onProgress) onProgress(d, total);
+          // Launch multi-worker CPU threads for ultra-wide crops concurrently with GPU.
+          std::atomic<int> nextCpu{0};
+          std::vector<std::thread> cpuThreads;
+          if (cpuWorkers > 0) {
+            cpuThreads.reserve((size_t)cpuWorkers);
+            for (int wi = 0; wi < cpuWorkers; ++wi) {
+              Engine* eng = wi == 0 ? &eng_ : &clones_[(size_t)wi - 1];
+              cpuThreads.emplace_back([&, eng]() {
+                Tensor in, res;
+                cv::Mat resizedBuf;
+                for (;;) {
+                  if (cancel && cancel->load()) {
+                    aborted = true;
+                    return;
+                  }
+                  const int k = nextCpu.fetch_add(1);
+                  if (k >= nCpu) return;
+                  const int origIdx = cpuIdx[(size_t)k];
+                  recPreprocessOneInto(crops[(size_t)origIdx], cfg_, in, resizedBuf);
+                  eng->runSingleInto(in, res);
+                  out[(size_t)origIdx] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
+                  const int d = ++done;
+                  if (onProgress) onProgress(d, total);
+                }
+              });
             }
-          };
-
-          std::thread t2;
-          if (nBatches >= 2 && gpuStaticEng2_) {
-            t2 = std::thread(runGpuWorker, gpuStaticEng2_.get());
           }
-          std::thread tWide;
-          if (!wideIdx.empty()) {
-            tWide = std::thread([&]() {
-              Tensor in, res;
+
+          // Helper to run a static GPU bucket with 2 pipelined infer requests.
+          auto runGpuBucket = [&](const std::vector<int>& idxs, int batchSz, int bucketW,
+                                  Engine* ge1, Engine* ge2) {
+            const int nItems = (int)idxs.size();
+            if (nItems == 0) return;
+            const int nBatches = (nItems + batchSz - 1) / batchSz;
+            const size_t dstPlane = (size_t)imgH * (size_t)bucketW;
+            const size_t sampleStride = (size_t)imgC * dstPlane;
+            std::atomic<int> nextBatch{0};
+            auto worker = [&](Engine* ge) {
+              Tensor batchIn, batchOut, oneIn;
+              batchIn.shape = {batchSz, imgC, imgH, bucketW};
+              batchIn.data.resize((size_t)batchSz * sampleStride);
               cv::Mat resizedBuf;
-              for (int origIdx : wideIdx) {
+              for (;;) {
                 if (cancel && cancel->load()) {
                   aborted = true;
                   return;
                 }
-                recPreprocessOneInto(crops[(size_t)origIdx], cfg_, in, resizedBuf);
-                eng_.runSingleInto(in, res);
-                out[(size_t)origIdx] = decodeRow(res.data.data(), res.shape[1], res.shape[2]);
-                const int d = ++done;
+                const int bi = nextBatch.fetch_add(1);
+                if (bi >= nBatches) return;
+                const int start = bi * batchSz;
+                const int bsz = std::min(batchSz, nItems - start);
+                std::fill(batchIn.data.begin(), batchIn.data.end(), 0.0f);
+                for (int b = 0; b < bsz; ++b) {
+                  const cv::Mat& crop = crops[(size_t)idxs[(size_t)(start + b)]];
+                  recPreprocessOneInto(crop, cfg_, oneIn, resizedBuf);
+                  const int srcW = oneIn.shape[3];
+                  float* dstSample = batchIn.data.data() + (size_t)b * sampleStride;
+                  if (srcW == bucketW) {
+                    const size_t copyN = std::min(sampleStride, oneIn.data.size());
+                    std::memcpy(dstSample, oneIn.data.data(), copyN * sizeof(float));
+                  } else {
+                    const int copyW = std::min(srcW, bucketW);
+                    const size_t srcPlane = (size_t)imgH * (size_t)srcW;
+                    for (int c = 0; c < imgC; ++c) {
+                      const float* srcC = oneIn.data.data() + (size_t)c * srcPlane;
+                      float* dstC = dstSample + (size_t)c * dstPlane;
+                      for (int y = 0; y < imgH; ++y) {
+                        std::memcpy(dstC + (size_t)y * (size_t)bucketW,
+                                    srcC + (size_t)y * (size_t)srcW,
+                                    (size_t)copyW * sizeof(float));
+                      }
+                    }
+                  }
+                }
+                ge->runSingleInto(batchIn, batchOut);
+                const int T = batchOut.shape[1];
+                const int C = batchOut.shape[2];
+                const size_t outStride = (size_t)T * (size_t)C;
+                for (int b = 0; b < bsz; ++b) {
+                  const int origIdx = idxs[(size_t)(start + b)];
+                  out[(size_t)origIdx] =
+                      decodeRow(batchOut.data.data() + (size_t)b * outStride, T, C);
+                }
+                const int d = done.fetch_add(bsz) + bsz;
                 if (onProgress) onProgress(d, total);
               }
-            });
+            };
+            std::thread t2;
+            if (nBatches >= 2 && ge2) t2 = std::thread(worker, ge2);
+            worker(ge1);
+            if (t2.joinable()) t2.join();
+          };
+
+          // Bucket 1: <= 320px on static [16,3,48,320] GPU FP16
+          runGpuBucket(stdIdx, kStaticBatch, imgW, gpuStaticEng_.get(), gpuStaticEng2_.get());
+          // Bucket 2: 320..640px on static [8,3,48,640] GPU FP16 (if enabled)
+          if (useGpu640 && !aborted) {
+            runGpuBucket(medIdx, kMedBatch, medW, gpuStatic640Eng_.get(), gpuStatic640Eng2_.get());
           }
-          runGpuWorker(gpuStaticEng_.get());
-          if (t2.joinable()) t2.join();
-          if (tWide.joinable()) tWide.join();
+          for (auto& t : cpuThreads) t.join();
           if (aborted) return {};
           return out;
         }
@@ -945,8 +1058,10 @@ class RecModel {
   std::vector<std::string> chars_;
   int workers_ = 1;
   std::vector<Engine> clones_;  // created on first use by recognizeMany
-  std::unique_ptr<Engine> gpuStaticEng_;   // lazy static [16,3,48,320] Intel GPU FP16 engine
-  std::unique_ptr<Engine> gpuStaticEng2_;  // 2nd pipelined infer request sharing compiled model
+  std::unique_ptr<Engine> gpuStaticEng_;     // lazy static [16,3,48,320] Intel GPU FP16 engine
+  std::unique_ptr<Engine> gpuStaticEng2_;    // 2nd pipelined infer request for 320 bucket
+  std::unique_ptr<Engine> gpuStatic640Eng_;  // lazy static [8,3,48,640] Intel GPU FP16 engine
+  std::unique_ptr<Engine> gpuStatic640Eng2_; // 2nd pipelined infer request for 640 bucket
 };
 
 // ---------------------------------------------------------------------------

@@ -1311,6 +1311,8 @@ class OcrPipeline {
     const int savedBandLimit = det_->config().limitSideLen;
     const int tileLimit = std::max(savedBandLimit, upscaleBands ? 2560 : 1664);
     det_->config().limitSideLen = tileLimit;
+    const int numBands = (H + coreStep - 1) / coreStep;
+    const bool useStaticGpuDet = numBands >= 4;
     std::vector<std::vector<cv::Point>> out;
     std::vector<cv::Rect> outBbs;
     for (int coreTop = 0; coreTop < H; coreTop += coreStep) {
@@ -1330,7 +1332,7 @@ class OcrPipeline {
                    cv::Size(std::max(1, (int)std::lround(band.cols * bandScale)),
                             std::max(1, (int)std::lround(band.rows * bandScale))),
                    0, 0, cv::INTER_CUBIC);
-        bp = det_->run(bandUp, &bandScores);
+        bp = det_->run(bandUp, &bandScores, useStaticGpuDet);
         cv::Mat bandGray;
         cv::cvtColor(band, bandGray, cv::COLOR_BGR2GRAY);
         std::vector<std::vector<cv::Point>> filtered;
@@ -1355,7 +1357,7 @@ class OcrPipeline {
         bp = std::move(filtered);
         bandScores = std::move(filteredScores);
       } else {
-        bp = det_->run(band, &bandScores);
+        bp = det_->run(band, &bandScores, useStaticGpuDet);
       }
       repairVerticalClusterPolys(band, bp, &bandScores, cancel);
       if (cancel && cancel->load()) {

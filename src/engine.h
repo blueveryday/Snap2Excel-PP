@@ -549,15 +549,17 @@ class Engine {
                                       opt.staticInputShape.data(),
                                       &ps) == detail::OpenVinoApi::kOk) {
               if (ov.modelReshapeSingle(model, ps) == detail::OpenVinoApi::kOk) {
+                const char* perfHint =
+                    opt.staticInputShape[0] == 1 ? "LATENCY" : "THROUGHPUT";
                 if (!ov.cacheDirUtf8.empty()) {
                   st = ov.coreCompileModel(ov.core, model, "GPU", 6, &compiled,
                                            "INFERENCE_PRECISION_HINT", precHint,
-                                           "PERFORMANCE_HINT", "THROUGHPUT",
+                                           "PERFORMANCE_HINT", perfHint,
                                            "CACHE_DIR", ov.cacheDirUtf8.c_str());
                 } else {
                   st = ov.coreCompileModel(ov.core, model, "GPU", 4, &compiled,
                                            "INFERENCE_PRECISION_HINT", precHint,
-                                           "PERFORMANCE_HINT", "THROUGHPUT");
+                                           "PERFORMANCE_HINT", perfHint);
                 }
               }
               ov.partialShapeFree(&ps);
