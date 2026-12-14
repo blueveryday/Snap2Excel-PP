@@ -2008,6 +2008,7 @@ inline bool probeFadedInkFast(const cv::Mat& gray, int* outP02 = nullptr, int* o
     for (int x = 0; x < w; x += stepX) samples.push_back(p[x]);
   }
   if (samples.size() < 128) return false;
+  const size_t i005 = (samples.size() * 5) / 1000;
   const size_t i02 = (samples.size() * 2) / 100;
   const size_t i90 = (samples.size() * 90) / 100;
   std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i90, samples.end());
@@ -2015,9 +2016,14 @@ inline bool probeFadedInkFast(const cv::Mat& gray, int* outP02 = nullptr, int* o
   std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i02,
                    samples.begin() + (std::ptrdiff_t)i90);
   const int p02 = (int)samples[i02];
+  std::nth_element(samples.begin(), samples.begin() + (std::ptrdiff_t)i005,
+                   samples.begin() + (std::ptrdiff_t)i02);
+  const int p005 = (int)samples[i005];
   if (outP02) *outP02 = p02;
   if (outP90) *outP90 = p90;
-  return p90 >= 205 && p02 >= 72 && (p90 - p02) >= 25 && (p90 - p02) <= 165;
+  // Sparse clean tables (<2% ink coverage) have high p02 even when strokes are pitch black;
+  // require the darkest 0.5% of pixels to also be washed out before classifying as faded.
+  return p90 >= 205 && p02 >= 72 && p005 >= 60 && (p90 - p02) >= 25 && (p90 - p02) <= 165;
 }
 
 inline cv::Mat maybeBoostFadedInk(const cv::Mat& bgr, PreprocessInfo* info) {

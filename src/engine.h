@@ -188,6 +188,11 @@ struct OvShape {
   int64_t* dims;
 };
 
+struct OvAvailableDevices {
+  char** devices;
+  size_t size;
+};
+
 struct OvCoreOpaque;
 struct OvCompiledModelOpaque;
 struct OvInferRequestOpaque;
@@ -228,10 +233,14 @@ struct OpenVinoApi {
   using TensorFreeFn = void(__cdecl*)(OvTensorOpaque*);
   using ShapeCreateFn = Status(__cdecl*)(int64_t, const int64_t*, OvShape*);
   using ShapeFreeFn = Status(__cdecl*)(OvShape*);
+  using CoreGetAvailDevsFn = Status(__cdecl*)(const OvCoreOpaque*, OvAvailableDevices*);
+  using AvailDevsFreeFn = void(__cdecl*)(OvAvailableDevices*);
 
   HMODULE dll = nullptr;
   OvCoreOpaque* core = nullptr;
   bool ready = false;
+  bool gpuAvailable = false;
+  std::string cacheDirUtf8;
 
   CoreCreateFn coreCreate = nullptr;
   CoreFreeFn coreFree = nullptr;
@@ -256,6 +265,8 @@ struct OpenVinoApi {
   TensorFreeFn tensorFree = nullptr;
   ShapeCreateFn shapeCreate = nullptr;
   ShapeFreeFn shapeFree = nullptr;
+  CoreGetAvailDevsFn coreGetAvailDevs = nullptr;
+  AvailDevsFreeFn availDevsFree = nullptr;
 
   static OpenVinoApi& instance() {
     static OpenVinoApi api;
@@ -300,8 +311,27 @@ struct OpenVinoApi {
         load(shapeCreate, "ov_shape_create") &&
         load(shapeFree, "ov_shape_free");
     if (!ok) return;
+    load(coreGetAvailDevs, "ov_core_get_available_devices");
+    load(availDevsFree, "ov_available_devices_free");
     if (coreCreate(&core) == kOk && core != nullptr) {
       ready = true;
+      if (!dir.empty()) {
+        const std::wstring cdir = dir + L"\\ov_cache";
+        CreateDirectoryW(cdir.c_str(), nullptr);
+        cacheDirUtf8 = narrowUtf8(cdir);
+      }
+      if (coreGetAvailDevs && availDevsFree && fileExistsNearExe(L"openvino_intel_gpu_plugin.dll")) {
+        OvAvailableDevices devs{};
+        if (coreGetAvailDevs(core, &devs) == kOk) {
+          for (size_t i = 0; i < devs.size; ++i) {
+            if (devs.devices && devs.devices[i] && std::strncmp(devs.devices[i], "GPU", 3) == 0) {
+              gpuAvailable = true;
+              break;
+            }
+          }
+          availDevsFree(&devs);
+        }
+      }
     }
   }
 };
@@ -356,15 +386,21 @@ inline bool ortDmlEpAvailable() {
           GetModuleHandleW(L"DirectML.dll") != nullptr);
 }
 
-// Compatibility name kept for recognizer.cpp / gui.cpp callers: true when the bundled
-// ONNX Runtime supports GPU execution (CUDA EP or DirectML EP).
-inline bool paddleCompiledWithGpu() {
-  return detail::fileExistsNearExe(L"onnxruntime_providers_cuda.dll") || ortDmlEpAvailable();
+inline bool openVinoGpuAvailable() {
+  return detail::fileExistsNearExe(L"openvino_intel_gpu_plugin.dll") &&
+         detail::OpenVinoApi::instance().gpuAvailable;
 }
 
-// Compatibility name: true when a discrete CUDA GPU + CUDA EP is ready for Auto mode.
+// Compatibility name kept for recognizer.cpp / gui.cpp callers: true when the bundled
+// runtime supports GPU execution (CUDA EP, OpenVINO Intel GPU, or DirectML EP).
+inline bool paddleCompiledWithGpu() {
+  return detail::fileExistsNearExe(L"onnxruntime_providers_cuda.dll") ||
+         openVinoGpuAvailable() || ortDmlEpAvailable();
+}
+
+// Compatibility name: true when a discrete CUDA GPU or OpenVINO Intel GPU is ready for Auto mode.
 inline bool paddleGpuAvailable(int gpuId = 0) {
-  return ortCudaEpAvailable(gpuId);
+  return ortCudaEpAvailable(gpuId) || openVinoGpuAvailable();
 }
 
 // Per-model engine configuration. `enableOnednn` opts a model (det/cell) into the
@@ -460,16 +496,29 @@ class Engine {
       return std::make_shared<Ort::Session>(detail::sharedOrtEnv(), onnxPath_.c_str(), so);
     };
 
-    auto tryBuildOpenVino = [&]() -> bool {
+    auto tryBuildOpenVino = [&](bool useGpu = false, const char* precHint = "f32") -> bool {
       auto& ov = detail::OpenVinoApi::instance();
       if (!ov.ready || !ov.core) return false;
+      if (useGpu && !ov.gpuAvailable) return false;
       static std::mutex ovCompileMutex;
       std::lock_guard<std::mutex> lock(ovCompileMutex);
-      const std::string thrStr = std::to_string(numThreads);
       detail::OvCompiledModelOpaque* compiled = nullptr;
-      const int st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "CPU", 4, &compiled,
-                                       "INFERENCE_PRECISION_HINT", "f32",
-                                       "INFERENCE_NUM_THREADS", thrStr.c_str());
+      int st = -1;
+      if (useGpu) {
+        if (!ov.cacheDirUtf8.empty()) {
+          st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "GPU", 4, &compiled,
+                                 "INFERENCE_PRECISION_HINT", precHint,
+                                 "CACHE_DIR", ov.cacheDirUtf8.c_str());
+        } else {
+          st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "GPU", 2, &compiled,
+                                 "INFERENCE_PRECISION_HINT", precHint);
+        }
+      } else {
+        const std::string thrStr = std::to_string(numThreads);
+        st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "CPU", 4, &compiled,
+                               "INFERENCE_PRECISION_HINT", precHint,
+                               "INFERENCE_NUM_THREADS", thrStr.c_str());
+      }
       if (st != detail::OpenVinoApi::kOk || !compiled) return false;
       detail::OvInferRequestOpaque* req = nullptr;
       if (ov.compiledCreateReq(compiled, &req) != detail::OpenVinoApi::kOk || !req) {
@@ -514,10 +563,52 @@ class Engine {
       return true;
     };
 
+    auto buildOpenVinoIntelGpu = [&]() {
+      // Intel iGPU / Arc via OpenVINO GPU plugin + disk kernel cache (avoids DirectML's
+      // slow DX12 shader recompilation on Intel drivers). Route each model to its fastest
+      // lossless backend so CPU and Intel GPU run heterogeneously without stalling:
+      //   - RT-DETR cell_det (static 640x640): OpenVINO GPU FP32 (lossless, faster than CPU)
+      //   - PP-OCR rec (width-bucketed batch=16): OpenVINO GPU FP16 (cached per width bucket)
+      //   - PP-OCR det (dynamic HxW): OpenVINO CPU FP32 (faster & runs parallel with GPU cell)
+      //   - SLANet (Loop-17) / table_cls (1.8ms): ORT CPU
+      const bool isSlaNet = onnxPath_.find(L"SLANet") != std::wstring::npos;
+      const bool isCls = onnxPath_.find(L"table_cls") != std::wstring::npos;
+      const bool isCell = onnxPath_.find(L"cell_det") != std::wstring::npos;
+      const bool isDet = !isCell && (onnxPath_.find(L"_det\\") != std::wstring::npos ||
+                                     onnxPath_.find(L"_det/") != std::wstring::npos);
+      const bool isRec = onnxPath_.find(L"_rec\\") != std::wstring::npos ||
+                         onnxPath_.find(L"_rec/") != std::wstring::npos;
+      if (isCell) {
+        if (tryBuildOpenVino(true, "f32")) {
+          usingGpu_ = true;
+          return;
+        }
+      } else if (isRec) {
+        if (tryBuildOpenVino(true, "f16")) {
+          usingGpu_ = true;
+          return;
+        }
+      } else if (isDet) {
+        if (tryBuildOpenVino(false, "f32")) {
+          usingGpu_ = false;
+          return;
+        }
+      } else if (!isSlaNet && !isCls) {
+        if (tryBuildOpenVino(true, "f32")) {
+          usingGpu_ = true;
+          return;
+        }
+      }
+      session_ = buildOrtSession(false, false);
+      usingGpu_ = false;
+    };
+
     if (opt.device == PaddleDevice::Gpu) {
       if (ortCudaEpAvailable(opt.gpuId)) {
         session_ = buildOrtSession(true, false);
         usingGpu_ = true;
+      } else if (openVinoGpuAvailable()) {
+        buildOpenVinoIntelGpu();
       } else if (ortDmlEpAvailable()) {
         // SLANet's Loop-17 autoregressive decoder triggers per-step CPU<->D3D12 syncs on
         // DirectML and is far faster on ORT CPU (~220 ms). Keep it on CPU under DirectML.
@@ -531,27 +622,33 @@ class Engine {
         }
       } else {
         throw std::runtime_error(
-            "未检测到可用的 GPU 推理后端（需要 CUDA EP 或 DirectML.dll）。"
+            "未检测到可用的 GPU 推理后端（需要 CUDA EP、OpenVINO Intel GPU 或 DirectML.dll）。"
             "请检查显卡驱动与程序目录 DLL，或切换回 CPU / 自动模式。");
       }
-    } else if (opt.device == PaddleDevice::Auto && ortCudaEpAvailable(opt.gpuId)) {
-      try {
-        session_ = buildOrtSession(true, false);
-        usingGpu_ = true;
-      } catch (...) {
-        session_.reset();
-        usingGpu_ = false;
+    } else if (opt.device == PaddleDevice::Auto) {
+      if (ortCudaEpAvailable(opt.gpuId)) {
+        try {
+          session_ = buildOrtSession(true, false);
+          usingGpu_ = true;
+        } catch (...) {
+          session_.reset();
+          usingGpu_ = false;
+        }
+      } else if (openVinoGpuAvailable()) {
+        buildOpenVinoIntelGpu();
       }
     }
 
     if (!session_ && !ov_) {
-      if (opt.enableOnednn && tryBuildOpenVino()) {
+      if (opt.enableOnednn && tryBuildOpenVino(false, "f32")) {
         usingGpu_ = false;
         return;
       }
       session_ = buildOrtSession(false, false);
       usingGpu_ = false;
     }
+
+    if (ov_) return;
 
     if (!session_) {
       throw std::runtime_error("模型加载失败：" + modelDir +

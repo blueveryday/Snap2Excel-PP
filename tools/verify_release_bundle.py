@@ -31,6 +31,8 @@ REQUIRED = [
     "openvino_c.dll",
     "openvino.dll",
     "openvino_intel_cpu_plugin.dll",
+    "openvino_intel_gpu_plugin.dll",
+    "cache.json",
     "openvino_onnx_frontend.dll",
     "tbb12.dll",
     "tbbbind_2_5.dll",

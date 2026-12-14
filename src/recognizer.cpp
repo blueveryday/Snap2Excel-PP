@@ -520,11 +520,19 @@ Recognizer::Recognizer(const ModelDirs& dirs, ProvisionFn provision, bool reuseM
   // Skip Paddle GPU probing for backends that never touch paddle_inference.dll so VLM and
   // Tencent Cloud runs do not trigger delay-loading Paddle or initializing nvcuda.dll.
   const bool needsPaddle = !dirs.useTencentOcr && !isMinerUVlmAlgorithm(dirs.tableAlgorithm);
+  const bool useOvIntelGpu =
+      needsPaddle &&
+      (paddleDev == PaddleDevice::Gpu || paddleDev == PaddleDevice::Auto) &&
+      !ortCudaEpAvailable(gpuId) && openVinoGpuAvailable();
   const bool useGpuRuntime =
       needsPaddle && ((paddleDev == PaddleDevice::Gpu) ||
                       (paddleDev == PaddleDevice::Auto && paddleGpuAvailable(gpuId)));
   if (useGpuRuntime) {
-    impl_->hwProfile.allowParallelBranches = false;
+    // Under OpenVINO Intel GPU, det runs on CPU while cell runs on GPU, so keep parallel
+    // branches enabled for true CPU+iGPU overlap; rec still uses a single batched GPU session.
+    if (!useOvIntelGpu) {
+      impl_->hwProfile.allowParallelBranches = false;
+    }
     impl_->hwProfile.recWorkers = 1;
   } else if (const char* envW = std::getenv("SNAP2EXCEL_REC_WORKERS"); envW && *envW) {
     const int parsed = std::atoi(envW);
