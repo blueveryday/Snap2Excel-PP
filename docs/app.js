@@ -154,8 +154,46 @@
   setStageView(state.activeView);
 
   stageButtons.forEach((btn) => {
-    btn.addEventListener("click", () => setStageView(btn.dataset.view));
+    btn.addEventListener("click", () => {
+      setStageView(btn.dataset.view);
+      btn.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    });
   });
+
+  // Touch swipe left / right on product stage for mobile
+  const stageFrame = document.querySelector(".stage-frame");
+  if (stageFrame) {
+    let touchStartX = 0;
+    let touchStartY = 0;
+    stageFrame.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length !== 1) return;
+        touchStartX = e.touches[0].clientX;
+        touchStartY = e.touches[0].clientY;
+      },
+      { passive: true }
+    );
+    stageFrame.addEventListener(
+      "touchend",
+      (e) => {
+        if (!touchStartX || e.changedTouches.length !== 1) return;
+        const dx = e.changedTouches[0].clientX - touchStartX;
+        const dy = e.changedTouches[0].clientY - touchStartY;
+        touchStartX = 0;
+        if (Math.abs(dx) < 42 || Math.abs(dx) < Math.abs(dy) * 1.3) return;
+        const keys = Object.keys(STAGE_VIEWS);
+        const idx = keys.indexOf(state.activeView);
+        const nextIdx = dx < 0 ? (idx + 1) % keys.length : (idx - 1 + keys.length) % keys.length;
+        setStageView(keys[nextIdx]);
+        const activeBtn = document.querySelector(`[data-view="${keys[nextIdx]}"]`);
+        if (activeBtn) {
+          activeBtn.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+        }
+      },
+      { passive: true }
+    );
+  }
 
   // Theme Toggle (syncs light/dark stage view if currently on light/dark)
   const themeToggle = document.getElementById("theme-toggle");
