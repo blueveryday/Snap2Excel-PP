@@ -1742,6 +1742,54 @@ inline int detectTopWindowChromeHeight(const cv::Mat& bgr) {
   const int barH = yEnd - yStart;
   if (barH < 18 || barH > maxBar) return 0;
 
+  // Reject colored table header bars (navy/blue/teal/green/burgundy) and tables with
+  // side margins: real browser/PDF window chrome is a full-bleed neutral dark gray bar.
+  const int edgeW = std::clamp(w / 50, 4, 16);
+  int leftDark = 0, rightDark = 0, edgeTot = 0;
+  std::vector<int> chromas;
+  chromas.reserve((size_t)(barH * (w / 4)));
+  for (int y = yStart; y < yEnd; ++y) {
+    const uchar* gp = gray.ptr<uchar>(y);
+    const uchar* bp = bgr.ptr<uchar>(y);
+    for (int x = 0; x < edgeW; ++x) {
+      if (gp[x] < 105) ++leftDark;
+      if (gp[w - 1 - x] < 105) ++rightDark;
+      ++edgeTot;
+    }
+    for (int x = 0; x < w; x += 4) {
+      if (gp[x] < 105) {
+        const int b = bp[3 * x], g = bp[3 * x + 1], r = bp[3 * x + 2];
+        chromas.push_back(std::max({b, g, r}) - std::min({b, g, r}));
+      }
+    }
+  }
+  if (edgeTot == 0 || leftDark * 100 < edgeTot * 85 || rightDark * 100 < edgeTot * 85) return 0;
+  if (chromas.empty()) return 0;
+  std::nth_element(chromas.begin(), chromas.begin() + (std::ptrdiff_t)(chromas.size() / 2),
+                   chromas.end());
+  if (chromas[chromas.size() / 2] > 25) return 0;
+
+  // Reject dark wired-table header rows whose vertical grid lines continue directly
+  // down into the table body below yEnd.
+  const int vY0 = std::min(h - 1, yEnd + 2);
+  const int vY1 = std::min(h, yEnd + 26);
+  if (vY1 - vY0 >= 16) {
+    const int vSpan = vY1 - vY0;
+    int vBorders = 0;
+    int lastVx = -100;
+    for (int x = w / 20; x < (w * 19) / 20; ++x) {
+      int hits = 0;
+      for (int y = vY0; y < vY1; ++y) {
+        if (gray.at<uchar>(y, x) < 165) ++hits;
+      }
+      if (hits * 4 >= vSpan * 3) {
+        if (x - lastVx >= 30) ++vBorders;
+        lastVx = x;
+      }
+    }
+    if (vBorders >= 2) return 0;
+  }
+
   // Confirm bright document body immediately below the toolbar.
   const int checkY0 = std::min(h - 1, yEnd + 4);
   const int checkY1 = std::min(h, yEnd + 44);

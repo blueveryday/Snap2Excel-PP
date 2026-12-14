@@ -105,6 +105,80 @@ bool hasStrongWiredGrid(const cv::Mat& bgr) {
   return hSpanning >= 3 && vSpanning >= 3;
 }
 
+// Symmetric pure-CV guard for the opposite classification error: academic/financial
+// "booktabs" / three-line tables that have crisp horizontal rules but ZERO vertical
+// borders (not even faint gray ones). PP-LCNet frequently misclassifies these as
+// `wired_table`, which routes them to wired cell detectors that expect vertical walls.
+bool hasHorizontalOnlyRules(const cv::Mat& bgr) {
+  const int h = bgr.rows, w = bgr.cols;
+  if (h < 36 || w < 80) return false;
+
+  cv::Mat gray;
+  cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+  cv::Mat dark;
+  cv::threshold(gray, dark, 190, 255, cv::THRESH_BINARY_INV);
+
+  const int hk = std::max(30, w / 5);
+  cv::Mat hMask;
+  cv::morphologyEx(dark, hMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(hk, 1)));
+
+  struct HSpan { int y; int x0; int x1; };
+  std::vector<HSpan> hLines;
+  const int minHSpan = std::max(40, w / 2);
+  for (int y = 0; y < h; ++y) {
+    const uchar* row = hMask.ptr<uchar>(y);
+    int lo = -1, hi = -1, cnt = 0;
+    for (int x = 0; x < w; ++x) {
+      if (row[x]) {
+        if (lo < 0) lo = x;
+        hi = x;
+        ++cnt;
+      }
+    }
+    if (lo >= 0 && (hi - lo + 1) >= minHSpan && cnt >= (int)((hi - lo + 1) * 0.65)) {
+      if (!hLines.empty() && y - hLines.back().y <= 5) {
+        hLines.back().x0 = std::min(hLines.back().x0, lo);
+        hLines.back().x1 = std::max(hLines.back().x1, hi);
+      } else {
+        hLines.push_back({y, lo, hi});
+      }
+    }
+  }
+  if (hLines.size() < 2) return false;
+
+  const int yTop = std::max(0, hLines.front().y - 2);
+  const int yBot = std::min(h, hLines.back().y + 3);
+  const int tableH = yBot - yTop;
+  if (tableH < 24) return false;
+
+  // Sensitive vertical-border probe inside the table's vertical span so even faint
+  // gray (#E0E0E0) or colored vertical borders prevent overriding `wired_table`.
+  cv::Mat roiGray = gray(cv::Rect(0, yTop, w, tableH));
+  cv::Mat vDark, vAdp, vSrc;
+  cv::threshold(roiGray, vDark, 228, 255, cv::THRESH_BINARY_INV);
+  cv::adaptiveThreshold(roiGray, vAdp, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                        cv::THRESH_BINARY_INV, 15, 6);
+  cv::bitwise_or(vDark, vAdp, vSrc);
+
+  const int vk = std::max(18, (int)(tableH * 0.40));
+  if (vk >= tableH) return false;
+  cv::Mat vMask;
+  cv::morphologyEx(vSrc, vMask, cv::MORPH_OPEN,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, vk)));
+
+  // If ANY column has a continuous vertical border segment of length >= vk, it is not
+  // a horizontal-only table.
+  for (int x = 0; x < w; ++x) {
+    int colCnt = 0;
+    for (int y = 0; y < tableH; ++y) {
+      if (vMask.at<uchar>(y, x)) ++colCnt;
+    }
+    if (colCnt >= vk) return false;
+  }
+  return true;
+}
+
 // Visually recovers leading checkbox glyphs (■ solid square / □ hollow square) that
 // OCR detectors or recognizers frequently drop before list items inside table cells.
 // Purely geometric: checks dark non-grid connected components immediately to the left
@@ -298,7 +372,70 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
             if (ip[rx]) ++preInk;
           }
         }
-        if (preInk < 6) insideLeftEdge = true;
+        if (preInk < 6) {
+          // Guard against mistaking the first already-recognized CJK glyph inside the
+          // OCR box (e.g. square-framed '回'/'国'/'口'/'田'/'目') for a dropped checkbox:
+          // (1) Reject known square-framed leading CJK characters when insideLeftEdge.
+          // (2) Width-accounting check: if the remaining ink to the right of `c` is too
+          //     narrow to hold all recognized glyphs in `ob.text`, then `c` itself is the
+          //     first recognized glyph, not an extra dropped checkbox.
+          bool isFirstChar = false;
+          size_t lead = 0;
+          while (lead < ob.text.size() && (unsigned char)ob.text[lead] <= ' ') ++lead;
+          if (lead + 3 <= ob.text.size() && ((unsigned char)ob.text[lead] & 0xF0) == 0xE0) {
+            static const char* kBoxCjk[] = {
+                "\xE5\x9B\x9E", "\xE5\x9B\xBD", "\xE5\x9C\x8B", "\xE5\x8F\xA3",
+                "\xE6\x97\xA5", "\xE7\x9B\xAE", "\xE7\x94\xB0", "\xE5\x9B\x9B",
+                "\xE5\x9B\xA0", "\xE5\x9B\xAD", "\xE5\x9C\x92", "\xE5\x9B\xBE",
+                "\xE5\x9C\x96", "\xE5\x9B\xBA", "\xE5\x9B\xA2", "\xE5\x9C\x98",
+                "\xE5\x9C\x86", "\xE5\x9C\x93", "\xE5\x9B\xB4", "\xE5\x9C\x8D",
+                "\xE5\x9B\xB0", "\xE5\x9B\x9A", "\xE5\x9C\x88", "\xE5\x9C\x83",
+                "\xE7\x94\xB1", "\xE7\x94\xB2", "\xE7\x94\xB3", "\xE7\x94\xB5",
+                "\xE7\x99\xBD", "\xE7\x99\xBE", "\xE8\x87\xAA", "\xE4\xB8\x94",
+                "\xE5\x93\x81", "\xE6\x99\xB6"
+            };
+            const std::string firstUtf8 = ob.text.substr(lead, 3);
+            for (const char* ch : kBoxCjk) {
+              if (firstUtf8 == ch) {
+                isFirstChar = true;
+                break;
+              }
+            }
+            if (!isFirstChar) {
+              int nCjk = 0, nAscii = 0;
+              for (size_t k = lead; k < ob.text.size();) {
+                const unsigned char b0 = (unsigned char)ob.text[k];
+                if (b0 >= 0xE0 && k + 2 < ob.text.size()) {
+                  ++nCjk;
+                  k += 3;
+                } else if (b0 >= 0xC0 && k + 1 < ob.text.size()) {
+                  ++nAscii;
+                  k += 2;
+                } else {
+                  if (b0 > ' ') ++nAscii;
+                  ++k;
+                }
+              }
+              int inkRight = cRight;
+              const int rxEnd = std::min(w, bx1);
+              for (int ry = std::max(0, by0); ry < std::min(h, by1); ++ry) {
+                const uchar* ip = ink.ptr<uchar>(ry);
+                for (int rx = rxEnd - 1; rx > inkRight; --rx) {
+                  if (ip[rx]) {
+                    inkRight = rx;
+                    break;
+                  }
+                }
+              }
+              const double remW = (double)(inkRight - cRight);
+              const double estTextW = nCjk * (0.78 * c.bh) + nAscii * (0.38 * c.bh);
+              if (estTextW > 0.0 && remW < estTextW) {
+                isFirstChar = true;
+              }
+            }
+          }
+          if (!isFirstChar) insideLeftEdge = true;
+        }
       }
       if (!outsideLeft && !insideLeftEdge) continue;
 
@@ -366,6 +503,338 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
         }
       }
     }
+  }
+}
+
+// General-purpose post-processing for both SelfDeveloped and MinerU pipelines:
+// 1. Merges standalone accounting currency-symbol columns ($, €, £, ¥, ₹, etc., plus
+//    isolated OCR 'S' -> '$' when paired with formatted numbers) into their adjacent
+//    numeric column.
+// 2. Prunes 100%-empty spacer columns on borderless/wireless tables (and interior
+//    spacer columns on over-segmented wired tables, while preserving intentional
+//    trailing empty columns on wired forms).
+void normalizeTableColumns(TableResult& res) {
+  const int R = (int)res.grid.size();
+  if (R < 2) return;
+  const int C = (int)res.grid[0].size();
+  if (C < 2) return;
+  for (int r = 1; r < R; ++r) {
+    if ((int)res.grid[(size_t)r].size() != C) return;
+  }
+
+  auto trimWs = [](const std::string& s) -> std::string {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') ++a;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    return s.substr(a, b - a);
+  };
+
+  auto isStrictCurrency = [](const std::string& s) -> bool {
+    static const char* kSyms[] = {
+        "$", "\xE2\x82\xAC", "\xC2\xA3", "\xC2\xA5", "\xEF\xBF\xA5",
+        "\xE2\x82\xB9", "\xE2\x82\xA9", "\xC2\xA2",
+        "US$", "HK$", "NT$", "CA$", "AU$", "S$", "C$", "A$"
+    };
+    for (const char* sym : kSyms) {
+      if (s == sym) return true;
+    }
+    return false;
+  };
+
+  auto hasDigit = [](const std::string& s) -> bool {
+    for (unsigned char ch : s) {
+      if (ch >= '0' && ch <= '9') return true;
+    }
+    return false;
+  };
+
+  auto isNumericOrDash = [&](const std::string& s) -> bool {
+    if (s.empty()) return false;
+    if (s == "-" || s == "--" || s == "\xE2\x80\x94" || s == "\xE2\x80\x93" ||
+        s == "N/A" || s == "n/a") {
+      return true;
+    }
+    int digits = 0, letters = 0;
+    for (unsigned char ch : s) {
+      if (ch >= '0' && ch <= '9') ++digits;
+      else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) ++letters;
+    }
+    return digits >= 1 && letters <= 1;
+  };
+
+  auto isFormattedFinancialNum = [&](const std::string& s) -> bool {
+    int digits = 0, letters = 0;
+    bool hasPunct = false;
+    for (unsigned char ch : s) {
+      if (ch >= '0' && ch <= '9') ++digits;
+      else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) ++letters;
+      else if (ch == ',' || ch == '.' || ch == '(' || ch == ')' || ch == '-') hasPunct = true;
+    }
+    return digits >= 1 && letters == 0 && (hasPunct || digits >= 2);
+  };
+
+  const bool hasSpans = ((int)res.spans.size() == R);
+  auto getSpan = [&](int r, int c) -> CellSpan {
+    if (hasSpans && c < (int)res.spans[(size_t)r].size()) {
+      return res.spans[(size_t)r][(size_t)c];
+    }
+    return CellSpan{};
+  };
+
+  bool tableHasDollar = false;
+  for (int r = 0; r < R && !tableHasDollar; ++r) {
+    for (int c = 0; c < C; ++c) {
+      if (res.grid[(size_t)r][(size_t)c].find('$') != std::string::npos) {
+        tableHasDollar = true;
+        break;
+      }
+    }
+  }
+
+  bool changed = false;
+  std::vector<bool> emptiedByMerge((size_t)C, false);
+
+  // Pass 0 (wireless_table only): Merge a sparse, disjoint header/sub-header column
+  // (1-3 non-empty non-currency cells, at least 1 in top 3 rows, <= 1/3 of neighbor's
+  // density) into its immediately adjacent right numeric data column (zero row overlap,
+  // >= 3 cells with >= 70% numeric/dash). Fixes centered headers (including repeated
+  // sub-headers in multi-panel financial tables) split from right-aligned numbers.
+  if (res.tableCls == "wireless_table" && R >= 4 && C >= 3) {
+    auto colUnspanned = [&](int col) -> bool {
+      for (int r = 0; r < R; ++r) {
+        const CellSpan sp = getSpan(r, col);
+        if (sp.anchorRow >= 0 || sp.colspan > 1) return false;
+      }
+      return true;
+    };
+    for (int c = 0; c + 1 < C; ++c) {
+      if (!colUnspanned(c) || !colUnspanned(c + 1)) continue;
+      int totalC = 0, hdrCount = 0;
+      bool hasCurrency = false;
+      for (int r = 0; r < R; ++r) {
+        const std::string lc = trimWs(res.grid[(size_t)r][(size_t)c]);
+        if (lc.empty()) continue;
+        ++totalC;
+        if (r < 3) ++hdrCount;
+        if (isStrictCurrency(lc) || lc == "S") hasCurrency = true;
+      }
+      if (hasCurrency || hdrCount < 1 || totalC < 1 || totalC > 3) continue;
+
+      bool overlap = false;
+      int rBody = 0, rNum = 0;
+      for (int r = 0; r < R; ++r) {
+        const std::string lc = trimWs(res.grid[(size_t)r][(size_t)c]);
+        const std::string rc = trimWs(res.grid[(size_t)r][(size_t)(c + 1)]);
+        if (!lc.empty() && !rc.empty()) {
+          overlap = true;
+          break;
+        }
+        if (!rc.empty()) {
+          ++rBody;
+          if (isNumericOrDash(rc)) ++rNum;
+        }
+      }
+      if (overlap || rBody < 3 || totalC * 3 > rBody || rNum * 10 < rBody * 7) continue;
+
+      for (int r = 0; r < R; ++r) {
+        if (!trimWs(res.grid[(size_t)r][(size_t)c]).empty()) {
+          res.grid[(size_t)r][(size_t)(c + 1)] = std::move(res.grid[(size_t)r][(size_t)c]);
+          res.grid[(size_t)r][(size_t)c].clear();
+        }
+      }
+      emptiedByMerge[(size_t)c] = true;
+      changed = true;
+    }
+  }
+  // Pass A: Merge standalone accounting currency columns into adjacent numeric column.
+  if (C >= 3) {
+    for (int c = 0; c + 1 < C; ++c) {
+      bool spanBlocked = false;
+      int nonEmpty = 0, strictCur = 0, sCount = 0;
+      for (int r = 0; r < R; ++r) {
+        const CellSpan sp = getSpan(r, c);
+        if (sp.anchorRow >= 0 || sp.colspan > 1) {
+          spanBlocked = true;
+          break;
+        }
+        const std::string t = trimWs(res.grid[(size_t)r][(size_t)c]);
+        if (t.empty()) continue;
+        ++nonEmpty;
+        if (isStrictCurrency(t)) ++strictCur;
+        else if (t == "S") ++sCount;
+        else {
+          spanBlocked = true;
+          break;
+        }
+      }
+      if (spanBlocked || nonEmpty == 0) continue;
+
+      // Skip at most 1 completely empty unspanned spacer column between symbol and number.
+      int rCol = c + 1;
+      if (c + 2 < C) {
+        bool nextEmpty = true;
+        for (int r = 0; r < R; ++r) {
+          const CellSpan sp = getSpan(r, c + 1);
+          if (sp.anchorRow >= 0 || sp.colspan > 1 ||
+              !trimWs(res.grid[(size_t)r][(size_t)(c + 1)]).empty()) {
+            nextEmpty = false;
+            break;
+          }
+        }
+        if (nextEmpty) rCol = c + 2;
+      }
+
+      if (sCount > 0 && strictCur == 0 && sCount < 2 && !tableHasDollar) continue;
+
+      bool targetOk = true;
+      int digitHits = 0;
+      for (int r = 0; r < R; ++r) {
+        const std::string t = trimWs(res.grid[(size_t)r][(size_t)c]);
+        if (t.empty()) continue;
+        const CellSpan rsp = getSpan(r, rCol);
+        if (rsp.anchorRow >= 0 || rsp.colspan > 1) {
+          targetOk = false;
+          break;
+        }
+        const std::string rt = trimWs(res.grid[(size_t)r][(size_t)rCol]);
+        if (t == "S") {
+          if (!isFormattedFinancialNum(rt)) {
+            targetOk = false;
+            break;
+          }
+        } else if (!isNumericOrDash(rt)) {
+          targetOk = false;
+          break;
+        }
+        if (hasDigit(rt)) ++digitHits;
+      }
+      if (!targetOk || digitHits == 0) continue;
+
+      for (int r = 0; r < R; ++r) {
+        const std::string t = trimWs(res.grid[(size_t)r][(size_t)c]);
+        if (t.empty()) continue;
+        const std::string sym = (t == "S") ? "$" : t;
+        const std::string rt = trimWs(res.grid[(size_t)r][(size_t)rCol]);
+        if (rt.rfind(sym, 0) != 0) {
+          res.grid[(size_t)r][(size_t)rCol] = sym + rt;
+        }
+        res.grid[(size_t)r][(size_t)c].clear();
+      }
+      emptiedByMerge[(size_t)c] = true;
+      changed = true;
+    }
+  }
+
+  // Pass B: Prune 100%-empty spacer columns.
+  std::vector<bool> colEmpty((size_t)C, true);
+  std::vector<bool> colAnchorWide((size_t)C, false);
+  for (int c = 0; c < C; ++c) {
+    for (int r = 0; r < R; ++r) {
+      if (!trimWs(res.grid[(size_t)r][(size_t)c]).empty()) {
+        colEmpty[(size_t)c] = false;
+      }
+      const CellSpan sp = getSpan(r, c);
+      if (sp.anchorRow < 0 && sp.colspan > 1) {
+        colAnchorWide[(size_t)c] = true;
+      }
+    }
+  }
+
+  int emptyInterior = 0;
+  for (int c = 1; c + 1 < C; ++c) {
+    if (colEmpty[(size_t)c] && !colAnchorWide[(size_t)c]) ++emptyInterior;
+  }
+
+  std::vector<bool> dropCol((size_t)C, false);
+  int keptCount = 0;
+  const bool isWireless = (res.tableCls == "wireless_table");
+  for (int c = 0; c < C; ++c) {
+    bool canDrop = colEmpty[(size_t)c] && !colAnchorWide[(size_t)c];
+    if (canDrop) {
+      if (isWireless || emptiedByMerge[(size_t)c]) {
+        dropCol[(size_t)c] = true;
+      } else if (c > 0 && c + 1 < C && C >= 6 && emptyInterior >= 2) {
+        dropCol[(size_t)c] = true;
+      }
+    }
+    if (!dropCol[(size_t)c]) ++keptCount;
+  }
+
+  if (keptCount >= 1 && keptCount < C) {
+    std::vector<int> oldToNew((size_t)C, -1);
+    int nc = 0;
+    for (int c = 0; c < C; ++c) {
+      if (!dropCol[(size_t)c]) oldToNew[(size_t)c] = nc++;
+    }
+
+    std::vector<std::vector<std::string>> newGrid((size_t)R, std::vector<std::string>((size_t)nc));
+    for (int r = 0; r < R; ++r) {
+      for (int c = 0; c < C; ++c) {
+        if (oldToNew[(size_t)c] >= 0) {
+          newGrid[(size_t)r][(size_t)oldToNew[(size_t)c]] = std::move(res.grid[(size_t)r][(size_t)c]);
+        }
+      }
+    }
+    res.grid = std::move(newGrid);
+
+    if (hasSpans) {
+      std::vector<std::vector<CellSpan>> newSpans((size_t)R, std::vector<CellSpan>((size_t)nc));
+      for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < C; ++c) {
+          const int tc = oldToNew[(size_t)c];
+          if (tc < 0) continue;
+          const CellSpan sp = getSpan(r, c);
+          if (sp.anchorRow >= 0) continue;
+          int newCs = 0;
+          const int cEnd = std::min(C, c + std::max(1, sp.colspan));
+          for (int k = c; k < cEnd; ++k) {
+            if (!dropCol[(size_t)k]) ++newCs;
+          }
+          newCs = std::max(1, newCs);
+          const int newRs = std::min(R - r, std::max(1, sp.rowspan));
+          newSpans[(size_t)r][(size_t)tc] = {newRs, newCs, -1, -1};
+          for (int dr = 0; dr < newRs; ++dr) {
+            for (int dc = 0; dc < newCs; ++dc) {
+              if (dr == 0 && dc == 0) continue;
+              newSpans[(size_t)(r + dr)][(size_t)(tc + dc)] = {1, 1, r, tc};
+            }
+          }
+        }
+      }
+      res.spans = std::move(newSpans);
+    }
+
+    if ((int)res.colPx.size() == C) {
+      std::vector<double> newColPx;
+      newColPx.reserve((size_t)nc);
+      for (int c = 0; c < C; ++c) {
+        if (!dropCol[(size_t)c]) newColPx.push_back(res.colPx[(size_t)c]);
+      }
+      res.colPx = std::move(newColPx);
+    }
+    changed = true;
+  }
+
+  if (changed) {
+    const int newR = (int)res.grid.size();
+    const int newC = newR > 0 ? (int)res.grid[0].size() : 0;
+    res.html = "<html><body><table>";
+    for (int r = 0; r < newR; ++r) {
+      res.html += "<tr>";
+      for (int c = 0; c < newC; ++c) {
+        const CellSpan sp =
+            (r < (int)res.spans.size() && c < (int)res.spans[(size_t)r].size())
+                ? res.spans[(size_t)r][(size_t)c]
+                : CellSpan{};
+        if (sp.anchorRow >= 0) continue;
+        std::string attrs;
+        if (sp.colspan > 1) attrs += " colspan=\"" + std::to_string(sp.colspan) + "\"";
+        if (sp.rowspan > 1) attrs += " rowspan=\"" + std::to_string(sp.rowspan) + "\"";
+        res.html += "<td" + attrs + ">" + wired_detail::escapeHtml(res.grid[(size_t)r][(size_t)c]) + "</td>";
+      }
+      res.html += "</tr>";
+    }
+    res.html += "</table></body></html>";
   }
 }
 
@@ -1844,8 +2313,11 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
       auto clsPair = cls->classifyWithScore(bgr);
       tableCls = std::move(clsPair.first);
       clsScore = clsPair.second;
+      if (tableCls == "wired_table" && hasHorizontalOnlyRules(bgr)) {
+        tableCls = "wireless_table";
+        clsScore = 1.0;
+      }
     }
-    if (!reuseModels) cls.reset();
     checkBranch();
 
     tblReport(72, L"正在解析表格结构（MinerU v4.4.1 SLANet）…");
@@ -1982,6 +2454,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
 
   report(97, L"正在生成表格…");
   TableResult result = mineru::buildTableResultFromHtml(finalHtml, finalLogic, finalRects, tableCls);
+  normalizeTableColumns(result);
   result.preprocessMode = applied.modeLabel;
   result.preprocessDetail = applied.modeDetail;
   TR_LOG_INFO("mineru", "done table_cls=%s rows=%zu cols=%zu ocr_boxes=%zu",
@@ -2230,9 +2703,10 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       tableCls = cls->classify(bgr);
       if (tableCls == "wireless_table" && isStrongWired()) {
         tableCls = "wired_table";
+      } else if (tableCls == "wired_table" && hasHorizontalOnlyRules(bgr)) {
+        tableCls = "wireless_table";
       }
     }
-    if (!reuseModels) cls.reset();
     checkBranch();
 
     tblReport(66, L"正在解析表格结构…");
@@ -2920,9 +3394,9 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       }
     }
   }
+  normalizeTableColumns(result);
 
   if (!reuseModels) {
-    ocr.reset();
     cls.reset();
     structure.reset();
     cell.reset();

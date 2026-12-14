@@ -523,6 +523,80 @@ inline bool detectGridCoordinates(const cv::Mat& hMask, const cv::Mat& vMask,
 
   *ys = clusterProjectionPeaks(rowProj, rowKeep, effMinRowGap);
   *xs = clusterProjectionPeaks(colProj, colKeep, cfg.minColGapPx);
+
+  // Reject phantom vertical rules caused by vertically aligned character strokes across
+  // rows with repeated prefixes (e.g. CJK radicals or aligned punctuation). A genuine
+  // vertical table rule spans continuously across inter-row whitespace rather than only
+  // appearing as disconnected glyph-height strokes inside OCR text boxes.
+  if (xs->size() >= 2 && effH > 0) {
+    const int minContigV =
+        std::min((int)(effH * 0.55), std::max((int)std::lround(medH * 2.0), (int)(effH * 0.22)));
+    std::vector<int> filteredXs;
+    filteredXs.reserve(xs->size());
+    for (size_t idx = 0; idx < xs->size(); ++idx) {
+      const int x = (*xs)[idx];
+      const int lx0 = std::max(0, x - 2), lx1 = std::min(w, x + 3);
+      int bestRun = 0, curRun = 0, gap = 0;
+      for (int y = yFirst; y <= yLast; ++y) {
+        bool hit = false;
+        const uchar* vp = vMask.ptr<uchar>(y);
+        for (int xx = lx0; xx < lx1; ++xx) {
+          if (vp[xx]) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) {
+          curRun += 1 + gap;
+          gap = 0;
+          if (curRun > bestRun) bestRun = curRun;
+        } else {
+          ++gap;
+          if (gap > 4) {
+            curRun = 0;
+            gap = 0;
+          }
+        }
+      }
+      if (bestRun < minContigV) continue;
+
+      // For interior vertical rules, if the line cuts strictly through the interior of
+      // >= 2 OCR text boxes while having almost no support in the whitespace outside
+      // those boxes, it is aligned text strokes rather than a column rule.
+      if (!ocrBoxes.empty() && idx > 0 && idx + 1 < xs->size()) {
+        const double pad = std::max(4.0, medH * 0.45);
+        int bisectedBoxes = 0;
+        std::vector<char> inText((size_t)(yLast - yFirst + 1), 0);
+        for (const auto& b : ocrBoxes) {
+          if (b.text.empty()) continue;
+          if ((double)x > b.rect.x1 + pad && (double)x < b.rect.x2 - pad) {
+            ++bisectedBoxes;
+            const int by0 = std::clamp((int)std::floor(b.rect.y1) - 1, yFirst, yLast);
+            const int by1 = std::clamp((int)std::ceil(b.rect.y2) + 1, yFirst, yLast);
+            for (int y = by0; y <= by1; ++y) inText[(size_t)(y - yFirst)] = 1;
+          }
+        }
+        if (bisectedBoxes >= 2) {
+          int outRows = 0, outHits = 0;
+          for (int y = yFirst; y <= yLast; ++y) {
+            if (inText[(size_t)(y - yFirst)]) continue;
+            ++outRows;
+            const uchar* vp = vMask.ptr<uchar>(y);
+            for (int xx = lx0; xx < lx1; ++xx) {
+              if (vp[xx]) {
+                ++outHits;
+                break;
+              }
+            }
+          }
+          if (outRows >= 12 && (double)outHits / (double)outRows < 0.18) continue;
+        }
+      }
+      filteredXs.push_back(x);
+    }
+    *xs = std::move(filteredXs);
+  }
+
   if (ys->size() < 2 || xs->size() < 4) return false;  // < 3 columns: a three-line table
   const double margin = std::max(10.0, medH * 0.5);
   if (!ocrBoxes.empty()) {
