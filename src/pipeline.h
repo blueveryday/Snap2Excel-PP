@@ -1154,6 +1154,29 @@ class OcrPipeline {
       const int inkThresh = darkInk ? (int)std::lround(midV + (maxV - midV) * 0.25)
                                     : (int)std::lround(midV - (midV - minV) * 0.25);
 
+      // Ignore continuous vertical gridline columns (>= 85% of box height, plus
+      // immediate anti-aliased neighbors >= 70%) so table borders inside a cell
+      // polygon do not mask clean horizontal valleys between text lines.
+      std::vector<int> colInk((size_t)bb.width, 0);
+      for (int y = 0; y < bb.height; ++y) {
+        const uchar* p = patch.ptr<uchar>(y);
+        for (int x = 0; x < bb.width; ++x) {
+          const bool isInk = darkInk ? ((int)p[x] < inkThresh) : ((int)p[x] > inkThresh);
+          if (isInk) ++colInk[(size_t)x];
+        }
+      }
+      const int vLineStrong = std::max(1, (bb.height * 85) / 100);
+      const int vLineAdj = std::max(1, (bb.height * 70) / 100);
+      std::vector<char> ignoreCol((size_t)bb.width, 0);
+      for (int x = 0; x < bb.width; ++x) {
+        if (colInk[(size_t)x] >= vLineStrong) {
+          ignoreCol[(size_t)x] = 1;
+          if (x > 0 && colInk[(size_t)(x - 1)] >= vLineAdj) ignoreCol[(size_t)(x - 1)] = 1;
+          if (x + 1 < bb.width && colInk[(size_t)(x + 1)] >= vLineAdj)
+            ignoreCol[(size_t)(x + 1)] = 1;
+        }
+      }
+
       std::vector<int> rowInk((size_t)bb.height, 0);
       std::vector<int> rowMinX((size_t)bb.height, bb.width);
       std::vector<int> rowMaxX((size_t)bb.height, -1);
@@ -1161,6 +1184,7 @@ class OcrPipeline {
         const uchar* p = patch.ptr<uchar>(y);
         int cnt = 0, xLo = bb.width, xHi = -1;
         for (int x = 0; x < bb.width; ++x) {
+          if (ignoreCol[(size_t)x]) continue;
           const bool isInk = darkInk ? ((int)p[x] < inkThresh) : ((int)p[x] > inkThresh);
           if (isInk) {
             ++cnt;
@@ -1230,6 +1254,25 @@ class OcrPipeline {
         const int sy0 = std::max(0, bb.y + bands[k].y0 - padTop);
         const int sy1 = std::min(img.rows - 1, bb.y + bands[k].y1 + padBot);
         if (sx1 <= sx0 || sy1 <= sy0) continue;
+        const cv::Rect subRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        // Skip if a standalone single-line sibling polygon already covers this line
+        // (avoids duplicating a bottom line like '干部' that DBNet also detected separately).
+        bool dupSibling = false;
+        for (int j = 0; j < n; ++j) {
+          if (j == i) continue;
+          const cv::Rect& ob = bbs[(size_t)j];
+          if (ob.area() <= 0 || (double)ob.height > medH * 1.45) continue;
+          const cv::Rect inter = subRect & ob;
+          if (inter.area() <= 0) continue;
+          const double minArea = (double)std::min(subRect.area(), ob.area());
+          const int minH = std::min(subRect.height, ob.height);
+          if ((double)inter.area() >= minArea * 0.55 &&
+              (double)inter.height >= (double)minH * 0.60) {
+            dupSibling = true;
+            break;
+          }
+        }
+        if (dupSibling) continue;
         outPolys.push_back(
             {cv::Point(sx0, sy0), cv::Point(sx1, sy0), cv::Point(sx1, sy1), cv::Point(sx0, sy1)});
         if (scores) outScores.push_back(sc);
@@ -1302,7 +1345,7 @@ class OcrPipeline {
             p.y = std::clamp((int)std::lround((double)p.y / bandScale), 0, band.rows - 1);
           }
           const cv::Rect bb = cv::boundingRect(poly) & cv::Rect(0, 0, band.cols, band.rows);
-          if (bb.width < 6 || bb.height < 8) continue;
+          if (bb.width < 8 || bb.height < 9) continue;
           double minV = 0.0, maxV = 0.0;
           cv::minMaxLoc(bandGray(bb), &minV, &maxV);
           if (maxV - minV < 28.0) continue;

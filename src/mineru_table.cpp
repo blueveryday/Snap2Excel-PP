@@ -352,6 +352,13 @@ std::vector<std::string> splitTextByCellBoundaries(const std::string& text, cons
     const size_t lb = static_cast<size_t>(
         std::lower_bound(cumWeights.begin(), cumWeights.end(), targetWeight) - cumWeights.begin());
     size_t splitIdx = lb + 1;
+    if (lb >= cumWeights.size()) {
+      splitIdx = cumWeights.size();
+    } else if (lb > 0) {
+      const double distPrev = std::fabs(targetWeight - cumWeights[lb - 1]);
+      const double distCurr = std::fabs(cumWeights[lb] - targetWeight);
+      if (distPrev < distCurr) splitIdx = lb;
+    }
 
     const size_t remainingBoundaries = candidateBoxes.size() - splitIndices.size() - 1;
     const size_t minIdx = previousIdx + 1;
@@ -1416,9 +1423,46 @@ std::vector<LogicPoint> recoverTableLogicPoints(const std::vector<Poly4x2>& ccwP
 
 // Mirrors utils_table_recover.py:match_ocr_cell
 std::map<int, std::vector<OcrItem>> matchOcrCell(const std::vector<OcrItem>& dtRecBoxes,
-                                                 const std::vector<Poly4x2>& cwPolygons) {
+                                                 const std::vector<Poly4x2>& cwPolygons,
+                                                 const cv::Mat* bgr) {
   std::map<int, std::vector<OcrItem>> matched;
   if (dtRecBoxes.empty() || cwPolygons.empty()) return matched;
+
+  cv::Mat gray;
+  if (bgr && !bgr->empty()) {
+    if (bgr->channels() == 3)
+      cv::cvtColor(*bgr, gray, cv::COLOR_BGR2GRAY);
+    else if (bgr->channels() == 4)
+      cv::cvtColor(*bgr, gray, cv::COLOR_BGRA2GRAY);
+    else
+      gray = *bgr;
+  }
+  auto segmentHasTextInk = [&](const Rect4& ocrBox, const Rect4& cellBox) -> bool {
+    if (gray.empty()) return true;
+    // Inset 2 px from cell borders so the drawn vertical/horizontal gridline itself is
+    // never mistaken for text ink when a DBNet unclip box slightly overhangs a border.
+    const int x1 = std::clamp(
+        static_cast<int>(std::ceil(std::max(ocrBox[0], cellBox[0] + 2.0))), 0, gray.cols);
+    const int x2 = std::clamp(
+        static_cast<int>(std::floor(std::min(ocrBox[2], cellBox[2] - 2.0))), 0, gray.cols);
+    const int y1 = std::clamp(
+        static_cast<int>(std::ceil(std::max(ocrBox[1], cellBox[1] + 1.0))), 0, gray.rows);
+    const int y2 = std::clamp(
+        static_cast<int>(std::floor(std::min(ocrBox[3], cellBox[3] - 1.0))), 0, gray.rows);
+    if (x2 - x1 < 3 || y2 - y1 < 3) return false;
+    const cv::Mat patch = gray(cv::Rect(x1, y1, x2 - x1, y2 - y1));
+    double minV = 0.0, maxV = 0.0;
+    cv::minMaxLoc(patch, &minV, &maxV);
+    if (maxV - minV < 38.0) return false;
+    const double midV = (minV + maxV) * 0.5;
+    const double meanV = cv::mean(patch)[0];
+    cv::Mat inkMask;
+    if (meanV >= midV)
+      cv::compare(patch, midV - 8.0, inkMask, cv::CMP_LT);
+    else
+      cv::compare(patch, midV + 8.0, inkMask, cv::CMP_GT);
+    return cv::countNonZero(inkMask) >= 4;
+  };
 
   std::vector<Rect4> predBoxes;
   predBoxes.reserve(cwPolygons.size());
@@ -1467,7 +1511,8 @@ std::map<int, std::vector<OcrItem>> matchOcrCell(const std::vector<OcrItem>& dtR
       const double minSegW = minProjectionSegmentWidth(gtBox.text, ocrBox);
       std::vector<int> filteredProj;
       for (int idx : projectionIndices) {
-        if (interW[(size_t)idx] >= minSegW) filteredProj.push_back(idx);
+        if (interW[(size_t)idx] >= minSegW && segmentHasTextInk(ocrBox, predBoxes[(size_t)idx]))
+          filteredProj.push_back(idx);
       }
       auto splitRes = splitCrossCellOcrResult(gtBox, ocrBox, predBoxes, filteredProj);
       if (!splitRes.empty()) {
@@ -1480,11 +1525,21 @@ std::map<int, std::vector<OcrItem>> matchOcrCell(const std::vector<OcrItem>& dtR
 
     const int bestIdx = selectClearBestCell(matchedIndices, coverage, iou, ocrBox, predBoxes);
     if (bestIdx >= 0) {
+      const double bw = ocrBox[2] - ocrBox[0];
+      const double bh = ocrBox[3] - ocrBox[1];
+      if (gtBox.score < 0.65 && bw <= 12.0 && bh <= 12.0 &&
+          !segmentHasTextInk(ocrBox, predBoxes[(size_t)bestIdx])) {
+        continue;
+      }
       matched[bestIdx].push_back(gtBox);
       continue;
     }
 
-    auto splitRes = splitCrossCellOcrResult(gtBox, ocrBox, predBoxes, matchedIndices);
+    std::vector<int> inkMatched;
+    for (int idx : matchedIndices) {
+      if (segmentHasTextInk(ocrBox, predBoxes[(size_t)idx])) inkMatched.push_back(idx);
+    }
+    auto splitRes = splitCrossCellOcrResult(gtBox, ocrBox, predBoxes, inkMatched);
     if (!splitRes.empty()) {
       for (auto& kv : splitRes) matched[kv.first].push_back(std::move(kv.second));
       continue;
@@ -1705,7 +1760,7 @@ WiredTableOutput runWiredTableRecognition(const cv::Mat& bgr,
   // Flip CCW -> CW (swap vertex 1 and vertex 3), matching WiredTableRecognition.__call__.
   for (auto& poly : polygons) std::swap(poly[1], poly[3]);
 
-  auto cellBoxMap = matchOcrCell(ocrItems, polygons);
+  auto cellBoxMap = matchOcrCell(ocrItems, polygons, &bgr);
   fillBlankRec(bgr, polygons, cellBoxMap, recFn);
 
   std::map<int, std::vector<std::string>> cellTextMap;

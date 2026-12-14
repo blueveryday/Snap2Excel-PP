@@ -118,8 +118,11 @@ std::vector<LogicPoint> recoverTableLogicPoints(const std::vector<Poly4x2>& ccwP
                                                 double colThresh = 15.0);
 
 // Matches OCR boxes to CW cell polygons with cross-cell splitting.
+// When `bgr` is provided, cross-cell splitting verifies that each candidate cell slice
+// actually contains text ink (preventing DBNet unclip overhang from chopping edge glyphs).
 std::map<int, std::vector<OcrItem>> matchOcrCell(const std::vector<OcrItem>& dtRecBoxes,
-                                                 const std::vector<Poly4x2>& cwPolygons);
+                                                 const std::vector<Poly4x2>& cwPolygons,
+                                                 const cv::Mat* bgr = nullptr);
 
 // Re-recognizes empty cells with sufficient contrast using local RecModel callback.
 void fillBlankRec(const cv::Mat& bgr, const std::vector<Poly4x2>& cwPolygons,

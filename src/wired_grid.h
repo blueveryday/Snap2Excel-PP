@@ -688,7 +688,13 @@ inline std::vector<std::vector<cv::Point>> splitPolygonsAtGridRules(
     for (size_t i = 0; i + 1 < bounds.size(); ++i) {
       const int a = bounds[i], b = bounds[i + 1];
       if (b - a < minPart) continue;
-      const cv::Rect r(a, y1, b - a, std::max(1, y2 - y1));
+      // Inset the ink check by 2px away from drawn vertical rules so the rule itself
+      // never fools the ink check on blank slivers, while keeping the emitted box
+      // flush to [a, b] so punctuation (e.g. '。') right next to a rule is not clipped.
+      const int xa = (i > 0) ? std::min(b - 1, a + 2) : a;
+      const int xb = (i + 1 < bounds.size() - 1) ? std::max(xa + 1, b - 2) : b;
+      if (xb - xa < 4) continue;
+      const cv::Rect r(xa, y1, xb - xa, std::max(1, y2 - y1));
       cv::Mat patch = gray(r);
       double minV = 0.0, maxV = 0.0;
       cv::minMaxLoc(patch, &minV, &maxV);

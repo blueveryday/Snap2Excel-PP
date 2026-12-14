@@ -2167,17 +2167,14 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
           bgr.cols == bgrIn.cols) {
         ocrOpt.precomputedPolys = &precomputedOrientPolys;
       }
-      // Grid-rule splitting repairs text lines that a downscaled detection merged across
-      // a column rule. Extreme-aspect images are now detected on bands at ~0.85 scale, so
-      // their lines are already clean; splitting them only fragments the text and hurts
-      // the rule-based recovery below. Skip it there.
-      OcrPipeline::PolyRefiner splitAtRules;
-      if (!OcrPipeline::isExtremeTall(bgr.rows, bgr.cols)) {
-        splitAtRules = [colorRules, gridSens](const cv::Mat& img,
-                                              const std::vector<std::vector<cv::Point>>& polys) {
-          return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules, gridSens);
-        };
-      }
+      // Grid-rule splitting repairs text lines that detection merged across a drawn
+      // column rule (including tiled bands of extreme-aspect tables where adjacent
+      // cell text sits within a few pixels of the vertical rule).
+      OcrPipeline::PolyRefiner splitAtRules =
+          [colorRules, gridSens](const cv::Mat& img,
+                                 const std::vector<std::vector<cv::Point>>& polys) {
+            return wired_detail::splitPolygonsAtGridRules(img, polys, colorRules, gridSens);
+          };
       ocrBoxes = ocr->run(bgr, onRecProgress, cancel, splitAtRules, ocrOpt);
       if (!reuseModels) ocr.reset();
     }
