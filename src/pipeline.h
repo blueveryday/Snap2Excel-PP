@@ -614,10 +614,16 @@ class OcrPipeline {
       b.rect = {(double)x1, (double)y1, (double)x2, (double)y2};
       b.text = results[i].text;
       b.score = results[i].score;
-      if (!cropRotated[(size_t)i] &&
-          (b.text == "1" || b.text == "l" || b.text == "|")) {
-        const cv::Rect bb = cv::Rect(x1, y1, x2 - x1, y2 - y1) & cv::Rect(0, 0, bgr.cols, bgr.rows);
-        if (bb.width > 0 && bb.height > 0 && isLoneSlashGlyph(bgr(bb))) b.text = "/";
+      const bool slashCandidate =
+          b.text.empty() || b.text == "1" || b.text == "l" || b.text == "L" ||
+          b.text == "|" || (cropRotated[(size_t)i] && (b.text == "-" || b.text == "\xE2\x80\x94"));
+      if (slashCandidate) {
+        const cv::Rect bb = cv::Rect(x1 - 1, y1 - 1, (x2 - x1) + 2, (y2 - y1) + 2) &
+                            cv::Rect(0, 0, bgr.cols, bgr.rows);
+        if (bb.width > 0 && bb.height > 0 && isLoneSlashGlyph(bgr(bb))) {
+          b.text = "/";
+          if (b.score < 0.85) b.score = 0.85;
+        }
       }
       out.push_back(std::move(b));
     }
@@ -659,11 +665,15 @@ class OcrPipeline {
     out.reserve(res.size());
     for (size_t i = 0; i < res.size(); ++i) {
       std::string txt = std::move(res[i].text);
-      if ((txt == "1" || txt == "l" || txt == "|") && i < crops.size() &&
-          isLoneSlashGlyph(crops[i])) {
+      double score = res[i].score;
+      const bool slashCandidate =
+          txt.empty() || txt == "/" || txt == "1" || txt == "l" ||
+          txt == "L" || txt == "|";
+      if (slashCandidate && i < crops.size() && isLoneSlashGlyph(crops[i])) {
         txt = "/";
+        if (score < 0.85) score = 0.85;
       }
-      out.emplace_back(std::move(txt), res[i].score);
+      out.emplace_back(std::move(txt), score);
     }
     return out;
   }
@@ -707,7 +717,11 @@ class OcrPipeline {
       const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
       const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
       const int area = stats.at<int>(i, cv::CC_STAT_AREA);
-      if (bw >= (int)(w * 0.75) || bh >= (int)(h * 0.85)) continue;  // skip cell border lines
+      // Skip thin horizontal/vertical cell border lines, but keep a tight diagonal '/'
+      // whose height spans most of a tight detection box.
+      const bool isHorizBorder = (bw >= (int)(w * 0.75) && bh <= std::max(4, h / 8));
+      const bool isVertBorder = (bh >= (int)(h * 0.85) && bw <= std::max(3, w / 10));
+      if (isHorizBorder || isVertBorder) continue;
       totalInk += area;
       if (area > bestArea) {
         bestArea = area;

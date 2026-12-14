@@ -1556,7 +1556,16 @@ void fillBlankRec(const cv::Mat& bgr, const std::vector<Poly4x2>& cwPolygons,
 
   for (size_t i = 0; i < cwPolygons.size(); ++i) {
     auto it = cellBoxMap.find(static_cast<int>(i));
-    if (it != cellBoxMap.end() && !it->second.empty()) continue;
+    if (it != cellBoxMap.end()) {
+      bool hasText = false;
+      for (const auto& existing : it->second) {
+        if (!trimSpaces(existing.text).empty()) {
+          hasText = true;
+          break;
+        }
+      }
+      if (hasText) continue;
+    }
     const auto& box = cwPolygons[i];
     const int x1 = static_cast<int>(box[0][0]) + 1;
     const int y1 = static_cast<int>(box[0][1]) + 1;
@@ -1659,7 +1668,12 @@ void fillBlankRec(const cv::Mat& bgr, const std::vector<Poly4x2>& cwPolygons,
       item.text = escapeHtml(recResults[j].first);
       item.score = recResults[j].second;
     }
-    cellBoxMap[ci].push_back(std::move(item));
+    if (!item.text.empty()) {
+      cellBoxMap[ci].clear();
+      cellBoxMap[ci].push_back(std::move(item));
+    } else if (cellBoxMap[ci].empty()) {
+      cellBoxMap[ci].push_back(std::move(item));
+    }
   }
 }
 
