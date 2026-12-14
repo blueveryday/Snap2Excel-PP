@@ -24,6 +24,7 @@
 #include "preprocess.h"
 #include "profile.h"
 #include "runtime_check.h"
+#include "self_wired.h"
 #include "tencent_ocr.h"
 #include "win_path.h"
 #include "wired_grid.h"
@@ -505,9 +506,7 @@ void recoverVisualCheckboxes(const cv::Mat& bgr, std::vector<OcrBox>& ocrBoxes) 
     }
   }
 }
-
-// General-purpose post-processing for both SelfDeveloped and MinerU pipelines:
-// 1. Merges standalone accounting currency-symbol columns ($, €, £, ¥, ₹, etc., plus
+// General-purpose post-processing for the SelfDeveloped pipeline:
 //    isolated OCR 'S' -> '$' when paired with formatted numbers) into their adjacent
 //    numeric column.
 // 2. Prunes 100%-empty spacer columns on borderless/wireless tables (and interior
@@ -2240,7 +2239,7 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
   const bool effColorRules = applied.colorRules;
   const GridSensitivity effGridSens =
       (dirs.gridSensitivity == GridSensitivity::Auto) ? applied.gridSensitivity : dirs.gridSensitivity;
-  const cv::Mat bgr = suppressTableInterference(applied.image, nullptr, applied.info.watermarkRemoved);
+  const cv::Mat bgr = applied.image;
 
   if (vlmEngine) {
     vlmEngine->release();
@@ -2313,11 +2312,8 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
       auto clsPair = cls->classifyWithScore(bgr);
       tableCls = std::move(clsPair.first);
       clsScore = clsPair.second;
-      if (tableCls == "wired_table" && hasHorizontalOnlyRules(bgr)) {
-        tableCls = "wireless_table";
-        clsScore = 1.0;
-      }
     }
+    if (!reuseModels) cls.reset();
     checkBranch();
 
     tblReport(72, L"正在解析表格结构（MinerU v4.4.1 SLANet）…");
@@ -2389,7 +2385,6 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
     checkCancel(cancel);
   }
 
-  recoverVisualCheckboxes(bgr, ocrBoxes);
   report(88, L"正在执行 MinerU v4.4.1 表格匹配…");
   std::vector<mineru::OcrItem> ocrItems = mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
 
@@ -2454,7 +2449,6 @@ std::vector<TableResult> Recognizer::Impl::runImageMinerU(const cv::Mat& bgrIn,
 
   report(97, L"正在生成表格…");
   TableResult result = mineru::buildTableResultFromHtml(finalHtml, finalLogic, finalRects, tableCls);
-  normalizeTableColumns(result);
   result.preprocessMode = applied.modeLabel;
   result.preprocessDetail = applied.modeDetail;
   TR_LOG_INFO("mineru", "done table_cls=%s rows=%zu cols=%zu ocr_boxes=%zu",
@@ -2707,6 +2701,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         tableCls = "wireless_table";
       }
     }
+    if (!reuseModels) cls.reset();
     checkBranch();
 
     tblReport(66, L"正在解析表格结构…");
@@ -3148,8 +3143,8 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
         };
       }
       const mineru::WiredTableOutput wiredOut =
-          mineru::runWiredTableRecognition(bgr, ocrItems, effColorRules,
-                                           effGridSens, blankRecFn);
+          self_wired::runWiredTableRecovery(bgr, ocrItems, effColorRules,
+                                            effGridSens, blankRecFn);
       checkCancel(cancel);
       if (!wiredOut.predHtml.empty()) {
         std::vector<mineru::Rect4> rects;
@@ -3397,6 +3392,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
   normalizeTableColumns(result);
 
   if (!reuseModels) {
+    ocr.reset();
     cls.reset();
     structure.reset();
     cell.reset();

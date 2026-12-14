@@ -352,13 +352,6 @@ std::vector<std::string> splitTextByCellBoundaries(const std::string& text, cons
     const size_t lb = static_cast<size_t>(
         std::lower_bound(cumWeights.begin(), cumWeights.end(), targetWeight) - cumWeights.begin());
     size_t splitIdx = lb + 1;
-    if (lb >= cumWeights.size()) {
-      splitIdx = cumWeights.size();
-    } else if (lb > 0) {
-      const double distPrev = std::fabs(targetWeight - cumWeights[lb - 1]);
-      const double distCurr = std::fabs(cumWeights[lb] - targetWeight);
-      if (distPrev < distCurr) splitIdx = lb;
-    }
 
     const size_t remainingBoundaries = candidateBoxes.size() - splitIndices.size() - 1;
     const size_t minIdx = previousIdx + 1;
@@ -1113,52 +1106,9 @@ std::vector<Poly4x2> extractWiredCellPolygons(const cv::Mat& bgr, bool colorRule
     for (int y = yFirst; y <= yLast; ++y) rowKeep[(size_t)y] = rowProj[(size_t)y] >= rowThresh;
     for (int x = xFirst; x <= xLast; ++x) colKeep[(size_t)x] = colProj[(size_t)x] >= colThresh;
 
+    const std::vector<int> ys = wired_detail::clusterProjectionPeaks(rowProj, rowKeep, 6);
     const std::vector<int> xs = wired_detail::clusterProjectionPeaks(colProj, colKeep, 8);
-    if (xs.size() < 3) return {};
-
-    // A merged cell (e.g. a person's gender/age spanning several stacked award rows)
-    // leaves a horizontal rule only inside the award column, so the full-width projection
-    // drops it and those sub-rows collapse into one. Add every row that spans most of a
-    // single column band as a boundary candidate; the DSU below keeps it where the line
-    // exists and merges across it where it does not.
-    std::vector<int> rowProjForCluster = rowProj;
-    std::vector<char> rowKeepAll = rowKeep;
-    std::vector<int> bandCount((size_t)h, 0);
-    for (size_t ci = 0; ci + 1 < xs.size(); ++ci) {
-      const int x0 = xs[ci], x1 = xs[ci + 1];
-      const int bandW = x1 - x0;
-      if (bandW < 24) continue;
-      // A real partial rule spans the whole band; character strokes do not.
-      const int need = static_cast<int>(bandW * 0.9);
-      for (int y = yFirst; y <= yLast; ++y) {
-        const uchar* p = hMask.ptr<uchar>(y);
-        int count = 0;
-        for (int x = x0; x < x1; ++x) count += p[x] ? 1 : 0;
-        bandCount[(size_t)y] = count;
-      }
-      // Tolerate 1-2 px of anti-aliasing/slant by looking at adjacent rows.
-      for (int y = yFirst; y <= yLast; ++y) {
-        const int best = std::max({bandCount[(size_t)y],
-                                   y > yFirst ? bandCount[(size_t)y - 1] : 0,
-                                   y < yLast ? bandCount[(size_t)y + 1] : 0});
-        if (best >= need) {
-          rowKeepAll[(size_t)y] = 1;
-          if (rowProjForCluster[(size_t)y] < 1) rowProjForCluster[(size_t)y] = 1;
-        }
-      }
-    }
-    std::vector<int> ys = wired_detail::clusterProjectionPeaks(rowProjForCluster, rowKeepAll, 6);
-    if (ys.size() < 3) return {};
-    // The bottom rule can sit on the image edge and be missed by line extraction,
-    // dropping the last row. Extend to the image edge when the last line is within one
-    // row pitch of it; an empty margin row is later trimmed as a noise edge.
-    {
-      std::vector<int> gaps;
-      for (size_t i = 1; i < ys.size(); ++i) gaps.push_back(ys[i] - ys[i - 1]);
-      std::sort(gaps.begin(), gaps.end());
-      const int medGap = gaps.empty() ? 0 : gaps[gaps.size() / 2];
-      if (ys.back() < h - 1 && h - 1 - ys.back() <= std::max(8, medGap)) ys.push_back(h - 1);
-    }
+    if (ys.size() < 3 || xs.size() < 3) return {};
 
     const int R = static_cast<int>(ys.size()) - 1;
     const int C = static_cast<int>(xs.size()) - 1;
@@ -1176,20 +1126,10 @@ std::vector<Poly4x2> extractWiredCellPolygons(const cv::Mat& bgr, bool colorRule
           if (cov < kMergeEdgeThresh) dsu.unite(r * C + c, r * C + (c + 1));
         }
         if (r + 1 < R) {
-          // Use the actual rule segment instead of raw mask coverage: a text line or
-          // watermark crossing a wide column can look like a border to borderCoverage
-          // and wrongly split a merged cell. A real rule spans most of the band.
-          const int y = ys[(size_t)r + 1];
-          const int x0 = xs[(size_t)c], x1 = xs[(size_t)c + 1];
-          const int need = std::max(3, static_cast<int>((x1 - x0) * 0.6));
-          bool line = false;
-          for (int yy = std::max(0, y - 1); yy <= std::min(h - 1, y + 1) && !line; ++yy) {
-            const uchar* p = hMask.ptr<uchar>(yy);
-            int count = 0;
-            for (int x = x0; x < x1; ++x) count += p[x] ? 1 : 0;
-            line = count >= need;
-          }
-          if (!line) dsu.unite(r * C + c, (r + 1) * C + c);
+          const double cov = wired_detail::borderCoverage(
+              hMask, gray, false, xs[(size_t)c], ys[(size_t)r + 1],
+              xs[(size_t)c + 1] - xs[(size_t)c], kEdgeGrad);
+          if (cov < kMergeEdgeThresh) dsu.unite(r * C + c, (r + 1) * C + c);
         }
       }
     }
@@ -1423,46 +1363,9 @@ std::vector<LogicPoint> recoverTableLogicPoints(const std::vector<Poly4x2>& ccwP
 
 // Mirrors utils_table_recover.py:match_ocr_cell
 std::map<int, std::vector<OcrItem>> matchOcrCell(const std::vector<OcrItem>& dtRecBoxes,
-                                                 const std::vector<Poly4x2>& cwPolygons,
-                                                 const cv::Mat* bgr) {
+                                                 const std::vector<Poly4x2>& cwPolygons) {
   std::map<int, std::vector<OcrItem>> matched;
   if (dtRecBoxes.empty() || cwPolygons.empty()) return matched;
-
-  cv::Mat gray;
-  if (bgr && !bgr->empty()) {
-    if (bgr->channels() == 3)
-      cv::cvtColor(*bgr, gray, cv::COLOR_BGR2GRAY);
-    else if (bgr->channels() == 4)
-      cv::cvtColor(*bgr, gray, cv::COLOR_BGRA2GRAY);
-    else
-      gray = *bgr;
-  }
-  auto segmentHasTextInk = [&](const Rect4& ocrBox, const Rect4& cellBox) -> bool {
-    if (gray.empty()) return true;
-    // Inset 2 px from cell borders so the drawn vertical/horizontal gridline itself is
-    // never mistaken for text ink when a DBNet unclip box slightly overhangs a border.
-    const int x1 = std::clamp(
-        static_cast<int>(std::ceil(std::max(ocrBox[0], cellBox[0] + 2.0))), 0, gray.cols);
-    const int x2 = std::clamp(
-        static_cast<int>(std::floor(std::min(ocrBox[2], cellBox[2] - 2.0))), 0, gray.cols);
-    const int y1 = std::clamp(
-        static_cast<int>(std::ceil(std::max(ocrBox[1], cellBox[1] + 1.0))), 0, gray.rows);
-    const int y2 = std::clamp(
-        static_cast<int>(std::floor(std::min(ocrBox[3], cellBox[3] - 1.0))), 0, gray.rows);
-    if (x2 - x1 < 3 || y2 - y1 < 3) return false;
-    const cv::Mat patch = gray(cv::Rect(x1, y1, x2 - x1, y2 - y1));
-    double minV = 0.0, maxV = 0.0;
-    cv::minMaxLoc(patch, &minV, &maxV);
-    if (maxV - minV < 38.0) return false;
-    const double midV = (minV + maxV) * 0.5;
-    const double meanV = cv::mean(patch)[0];
-    cv::Mat inkMask;
-    if (meanV >= midV)
-      cv::compare(patch, midV - 8.0, inkMask, cv::CMP_LT);
-    else
-      cv::compare(patch, midV + 8.0, inkMask, cv::CMP_GT);
-    return cv::countNonZero(inkMask) >= 4;
-  };
 
   std::vector<Rect4> predBoxes;
   predBoxes.reserve(cwPolygons.size());
@@ -1511,8 +1414,7 @@ std::map<int, std::vector<OcrItem>> matchOcrCell(const std::vector<OcrItem>& dtR
       const double minSegW = minProjectionSegmentWidth(gtBox.text, ocrBox);
       std::vector<int> filteredProj;
       for (int idx : projectionIndices) {
-        if (interW[(size_t)idx] >= minSegW && segmentHasTextInk(ocrBox, predBoxes[(size_t)idx]))
-          filteredProj.push_back(idx);
+        if (interW[(size_t)idx] >= minSegW) filteredProj.push_back(idx);
       }
       auto splitRes = splitCrossCellOcrResult(gtBox, ocrBox, predBoxes, filteredProj);
       if (!splitRes.empty()) {
@@ -1525,21 +1427,11 @@ std::map<int, std::vector<OcrItem>> matchOcrCell(const std::vector<OcrItem>& dtR
 
     const int bestIdx = selectClearBestCell(matchedIndices, coverage, iou, ocrBox, predBoxes);
     if (bestIdx >= 0) {
-      const double bw = ocrBox[2] - ocrBox[0];
-      const double bh = ocrBox[3] - ocrBox[1];
-      if (gtBox.score < 0.65 && bw <= 12.0 && bh <= 12.0 &&
-          !segmentHasTextInk(ocrBox, predBoxes[(size_t)bestIdx])) {
-        continue;
-      }
       matched[bestIdx].push_back(gtBox);
       continue;
     }
 
-    std::vector<int> inkMatched;
-    for (int idx : matchedIndices) {
-      if (segmentHasTextInk(ocrBox, predBoxes[(size_t)idx])) inkMatched.push_back(idx);
-    }
-    auto splitRes = splitCrossCellOcrResult(gtBox, ocrBox, predBoxes, inkMatched);
+    auto splitRes = splitCrossCellOcrResult(gtBox, ocrBox, predBoxes, matchedIndices);
     if (!splitRes.empty()) {
       for (auto& kv : splitRes) matched[kv.first].push_back(std::move(kv.second));
       continue;
@@ -1556,16 +1448,7 @@ void fillBlankRec(const cv::Mat& bgr, const std::vector<Poly4x2>& cwPolygons,
 
   for (size_t i = 0; i < cwPolygons.size(); ++i) {
     auto it = cellBoxMap.find(static_cast<int>(i));
-    if (it != cellBoxMap.end()) {
-      bool hasText = false;
-      for (const auto& existing : it->second) {
-        if (!trimSpaces(existing.text).empty()) {
-          hasText = true;
-          break;
-        }
-      }
-      if (hasText) continue;
-    }
+    if (it != cellBoxMap.end() && !it->second.empty()) continue;
     const auto& box = cwPolygons[i];
     const int x1 = static_cast<int>(box[0][0]) + 1;
     const int y1 = static_cast<int>(box[0][1]) + 1;
@@ -1584,71 +1467,7 @@ void fillBlankRec(const cv::Mat& bgr, const std::vector<Poly4x2>& cwPolygons,
       cellBoxMap[static_cast<int>(i)].push_back(std::move(emptyItem));
       continue;
     }
-    // Tighten tall/wide blank-cell crops around compact interior ink (e.g. a single "/" or "-"
-    // centered in a 73x92 merged cell). Without tightening, resizing the full cell down to 48px
-    // height shrinks a 6x15 slash to ~3x7 pixels so the CTC recognizer drops it.
-    cv::Mat recCrop = crop;
-    if (crop.rows > 26 && crop.cols > 12) {
-      cv::Mat gray;
-      if (crop.channels() == 3)
-        cv::cvtColor(crop, gray, cv::COLOR_BGR2GRAY);
-      else if (crop.channels() == 4)
-        cv::cvtColor(crop, gray, cv::COLOR_BGRA2GRAY);
-      else
-        gray = crop;
-      const int marginX = std::min(3, crop.cols / 6);
-      const int marginY = std::min(3, crop.rows / 6);
-      int hist[256] = {};
-      int bgTotal = 0;
-      for (int r = marginY; r < crop.rows - marginY; ++r) {
-        const uchar* gp = gray.ptr<uchar>(r);
-        for (int c = marginX; c < crop.cols - marginX; ++c) {
-          ++hist[gp[c]];
-          ++bgTotal;
-        }
-      }
-      int bgVal = 255;
-      if (bgTotal > 0) {
-        int acc = 0;
-        const int target = (bgTotal * 3) / 4;  // 75th percentile = cell paper background
-        for (int v = 0; v < 256; ++v) {
-          acc += hist[v];
-          if (acc >= target) {
-            bgVal = v;
-            break;
-          }
-        }
-      }
-      int ix0 = crop.cols, iy0 = crop.rows, ix1 = -1, iy1 = -1, inkCnt = 0;
-      for (int r = marginY; r < crop.rows - marginY; ++r) {
-        const uchar* gp = gray.ptr<uchar>(r);
-        for (int c = marginX; c < crop.cols - marginX; ++c) {
-          if (bgVal - (int)gp[c] >= 42) {
-            ix0 = std::min(ix0, c);
-            iy0 = std::min(iy0, r);
-            ix1 = std::max(ix1, c);
-            iy1 = std::max(iy1, r);
-            ++inkCnt;
-          }
-        }
-      }
-      if (inkCnt >= 4 && ix1 >= ix0 && iy1 >= iy0) {
-        const int inkW = ix1 - ix0 + 1;
-        const int inkH = iy1 - iy0 + 1;
-        if (inkH >= 4 && inkW >= 2 && (inkH * 10 < crop.rows * 7)) {
-          const int padY = std::clamp(inkH / 3, 4, 10);
-          const int padX = std::clamp(std::max(inkH / 2, 6), 6, 16);
-          const int cx0 = std::max(0, ix0 - padX);
-          const int cy0 = std::max(0, iy0 - padY);
-          const int cx1 = std::min(crop.cols, ix1 + 1 + padX);
-          const int cy1 = std::min(crop.rows, iy1 + 1 + padY);
-          if (cx1 > cx0 && cy1 > cy0) {
-            recCrop = crop(cv::Rect(cx0, cy0, cx1 - cx0, cy1 - cy0));
-          }
-        }
-      }
-    }
-    crops.push_back(recCrop.clone());
+    crops.push_back(crop.clone());
     cellIndices.push_back(static_cast<int>(i));
   }
 
@@ -1668,12 +1487,7 @@ void fillBlankRec(const cv::Mat& bgr, const std::vector<Poly4x2>& cwPolygons,
       item.text = escapeHtml(recResults[j].first);
       item.score = recResults[j].second;
     }
-    if (!item.text.empty()) {
-      cellBoxMap[ci].clear();
-      cellBoxMap[ci].push_back(std::move(item));
-    } else if (cellBoxMap[ci].empty()) {
-      cellBoxMap[ci].push_back(std::move(item));
-    }
+    cellBoxMap[ci].push_back(std::move(item));
   }
 }
 
@@ -1838,7 +1652,7 @@ WiredTableOutput runWiredTableRecognition(const cv::Mat& bgr,
   // Flip CCW -> CW (swap vertex 1 and vertex 3), matching WiredTableRecognition.__call__.
   for (auto& poly : polygons) std::swap(poly[1], poly[3]);
 
-  auto cellBoxMap = matchOcrCell(ocrItems, polygons, &bgr);
+  auto cellBoxMap = matchOcrCell(ocrItems, polygons);
   fillBlankRec(bgr, polygons, cellBoxMap, recFn);
 
   std::map<int, std::vector<std::string>> cellTextMap;
@@ -1863,76 +1677,6 @@ WiredTableOutput runWiredTableRecognition(const cv::Mat& bgr,
     lines.reserve(gathered.size());
     for (const auto& g : gathered) lines.push_back(g.text);
     cellTextMap[static_cast<int>(i)] = std::move(lines);
-  }
-
-  // Preserve table title line(s) sitting cleanly above the top horizontal grid line
-  // as full-width spanning header row(s), matching how wired_grid retains titles.
-  if (!polygons.empty() && !out.logicPoints.empty()) {
-    double tableX0 = 1e18, tableY0 = 1e18, tableX1 = -1e18, tableY1 = -1e18;
-    int maxCol = 0;
-    for (size_t i = 0; i < polygons.size(); ++i) {
-      for (int k = 0; k < 4; ++k) {
-        tableX0 = std::min(tableX0, polygons[i][k][0]);
-        tableY0 = std::min(tableY0, polygons[i][k][1]);
-        tableX1 = std::max(tableX1, polygons[i][k][0]);
-        tableY1 = std::max(tableY1, polygons[i][k][1]);
-      }
-      maxCol = std::max(maxCol, out.logicPoints[i].colEnd);
-    }
-    const double maxAboveGap = std::max(80.0, (tableY1 - tableY0) * 0.25);
-    std::vector<Rect4> titleRects;
-    std::vector<OcrFragment> titleFrags;
-    for (const auto& item : ocrItems) {
-      if (item.text.empty()) continue;
-      const Rect4 r = quadToRect02(item.quad);
-      const double cx = 0.5 * (r[0] + r[2]);
-      const double cy = 0.5 * (r[1] + r[3]);
-      if (cy < tableY0 - 2.0 && r[3] <= tableY0 + 6.0 && (tableY0 - cy) <= maxAboveGap &&
-          cx >= tableX0 - 20.0 && cx <= tableX1 + 20.0) {
-        titleRects.push_back(r);
-        titleFrags.push_back({r, item.text});
-      }
-    }
-    if (!titleFrags.empty()) {
-      const auto sortedIdx = sortedOcrBoxes(titleRects, 0.3);
-      std::vector<OcrFragment> ordered;
-      ordered.reserve(sortedIdx.size());
-      for (int k : sortedIdx) ordered.push_back(std::move(titleFrags[(size_t)k]));
-      const auto titleRows = gatherOcrListByRow(std::move(ordered), 0.3, false);
-      const int nTitle = static_cast<int>(titleRows.size());
-      if (nTitle > 0) {
-        std::vector<Poly4x2> newPolys;
-        std::vector<LogicPoint> newLogic;
-        std::map<int, std::vector<std::string>> newTextMap;
-        newPolys.reserve(polygons.size() + (size_t)nTitle);
-        newLogic.reserve(out.logicPoints.size() + (size_t)nTitle);
-        for (int r = 0; r < nTitle; ++r) {
-          const Rect4& tr = titleRows[(size_t)r].box;
-          Poly4x2 tp;
-          tp[0] = {tableX0, tr[1]};
-          tp[1] = {tableX1, tr[1]};
-          tp[2] = {tableX1, tr[3]};
-          tp[3] = {tableX0, tr[3]};
-          newPolys.push_back(tp);
-          newLogic.push_back({r, r, 0, maxCol});
-          newTextMap[r] = {titleRows[(size_t)r].text};
-        }
-        for (size_t i = 0; i < polygons.size(); ++i) {
-          newPolys.push_back(polygons[i]);
-          LogicPoint lp = out.logicPoints[i];
-          lp.rowStart += nTitle;
-          lp.rowEnd += nTitle;
-          newLogic.push_back(lp);
-          auto it = cellTextMap.find(static_cast<int>(i));
-          if (it != cellTextMap.end()) {
-            newTextMap[static_cast<int>(i) + nTitle] = std::move(it->second);
-          }
-        }
-        polygons = std::move(newPolys);
-        out.logicPoints = std::move(newLogic);
-        cellTextMap = std::move(newTextMap);
-      }
-    }
   }
 
   out.predHtml = plotHtmlTable(out.logicPoints, cellTextMap, polygons);
