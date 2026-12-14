@@ -1,4 +1,4 @@
-## Snap2Excel-PP v1.2.0
+## Snap2Excel-PP v1.3.0
 
 本次更新完成**推理引擎全面升级至 ONNX Runtime DirectML + OpenVINO**，新增**亚 10ms 交互式图像净化编辑器**、**4 组 14 项细粒度图像增强**与**自研高阶表格恢复**，同时整合四档识别算法与多页 PDF 工作流。Golden 语料 **8/8、0 mismatched cell(s)**。
 

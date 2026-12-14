@@ -40,7 +40,7 @@ import build_diff
 
 BUILD = ROOT / "build"
 RELEASE = BUILD / "release"
-VERSION = os.environ.get("SNAP2EXCEL_VERSION", "1.2.0")
+VERSION = os.environ.get("SNAP2EXCEL_VERSION", "1.3.0")
 STAGE_NAME = f"Snap2Excel-PP-{VERSION}"
 STAGE = RELEASE / STAGE_NAME
 MAIN_ZIP = RELEASE / "Snap2Excel-PP-win64.zip"
@@ -109,16 +109,16 @@ FULL_README = f"""Snap2Excel-PP 完整 CUDA 包 {VERSION}
 =====================================
 
 这是一个独立完整包，已包含：
-  - 主包的全部 GUI / 运行时 / 文档
-  - CUDA 版 Paddle Inference（PP-OCR / 表格模型 GPU）
-  - CUDA 11.8 / cuDNN 8.9 运行时
-  - VLM CUDA 后端（MinerU Standard / Advanced）
-  - CPU / Vulkan 回退
+  - 主包的全部 GUI / ONNX Runtime DirectML / OpenVINO / PDFium / 文档
+  - ONNX Runtime CUDA 12 执行提供器（onnxruntime_providers_cuda.dll）
+  - CUDA 12 / cuDNN 9 运行时（OCR 与 VLM 共享）
+  - VLM CUDA 12 后端（MinerU Standard / Advanced）
+  - OpenVINO / DirectML / Vulkan / CPU 自动回退
 
-直接解压到本地英文路径，双击 Snap2Excel-PP.exe 运行。
-没有 NVIDIA GPU 时，程序会自动回退到 CPU / Vulkan。
+直接解压到本地目录，双击 Snap2Excel-PP.exe 运行。
+没有 NVIDIA GPU 时，程序会自动回退到 OpenVINO / DirectML / Vulkan / CPU。
 
-注意：完整包体积较大；仅需 CPU 的用户请下载小体积主包。
+注意：完整包体积较大；普通用户直接下载小体积主包即可（已内置 DirectML 与 OpenVINO 加速）。
 """
 
 
@@ -191,10 +191,10 @@ def build_main(stage: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--paddle-gpu-lib", type=Path,
-                    default=ROOT / "out" / "cuda_paddle" / "extract" / "paddle" / "lib")
+    ap.add_argument("--ort-gpu-lib", "--paddle-gpu-lib", dest="ort_gpu_lib", type=Path,
+                    default=ROOT / "out" / "cuda_ort" / "ort-gpu-lib")
     ap.add_argument("--cuda-runtime", type=Path,
-                    default=ROOT / "out" / "cuda_paddle" / "runtime")
+                    default=ROOT / "out" / "cuda_ort" / "runtime")
     ap.add_argument("--llama-cuda-dir", type=Path, default=BUILD / "llama-cuda")
     ap.add_argument("--skip-cuda", action="store_true",
                     help="Only build the main + VLM assets (no CUDA OCR/full).")
@@ -246,7 +246,7 @@ def main() -> int:
     if args.skip_cuda:
         print("[i] --skip-cuda: OCR/full assets not built")
     else:
-        gpu_lib = args.paddle_gpu_lib
+        gpu_lib = args.ort_gpu_lib
         cuda_runtime = args.cuda_runtime
         for name in GPU_ORT:
             if not (gpu_lib / name).is_file():

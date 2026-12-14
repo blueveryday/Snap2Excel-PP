@@ -11,7 +11,7 @@
 ![ONNX Runtime](https://img.shields.io/badge/ONNX%20Runtime-1.24%20DirectML%2FCUDA-005CED?style=flat-square)
 ![OpenVINO](https://img.shields.io/badge/OpenVINO-CPU%20%2F%20Intel%20GPU-0068B5?style=flat-square)
 ![OpenCV](https://img.shields.io/badge/OpenCV-5.0.0-5C3EE8?style=flat-square)
-![Release](https://img.shields.io/badge/Version-1.2.0-1d6f42?style=flat-square)
+![Release](https://img.shields.io/badge/Version-1.3.0-1d6f42?style=flat-square)
 ![License](https://img.shields.io/badge/License-MinerU%20Open%20Source-3d5664?style=flat-square)
 
 [官网下载（加速镜像 + 校验）](https://snap2excel-pp.pages.dev/) · [GitHub Releases](https://github.com/x500x/Snap2Excel-PP/releases/latest) · [使用指南](guides/usage.md) · [云端配置](guides/cloud-ocr.md) · [排障与系统要求](guides/troubleshooting.md)

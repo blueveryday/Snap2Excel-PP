@@ -94,6 +94,7 @@ rem --- Ship the ONNX Runtime + optional OpenVINO CPU runtime next to the exes -
 xcopy /y /q third_party\onnxruntime\bin\*.dll build\ >nul
 if exist third_party\openvino\bin (
   xcopy /y /q third_party\openvino\bin\*.dll build\ >nul
-  echo [OK] OpenVINO CPU runtime DLLs copied next to the exe
+  if exist third_party\openvino\bin\cache.json copy /y third_party\openvino\bin\cache.json build\ >nul
+  echo [OK] OpenVINO CPU/GPU runtime DLLs copied next to the exe
 )
 echo [OK] ONNX Runtime / DirectML DLLs copied next to the exe

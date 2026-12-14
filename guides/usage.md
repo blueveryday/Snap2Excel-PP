@@ -25,7 +25,7 @@ python tools\fetch_llama.py --backend vulkan --download-model
 ### 软件本体自动更新
 
 - **内嵌配置与模型清单**：下拉框选项与 OCR 来源由 `resources/config.json` 定义，模型清单（下载地址 / 大小 / SHA-256）由 `resources/models.json` 定义，构建时直接内嵌进 exe，随软件版本一并更新（如需本地调试覆盖，也可在 exe 同目录放置版本号不低于内置版本的同名文件）。
-- **多版本识别与差分增量更新**：当前应用版本 **1.2.0**（见 exe 文件属性 / 窗口标题）。启动时会根据程序目录中的运行时自动识别当前安装变体（`标准版 (CPU + Vulkan)`、`CUDA VLM 加速版`、`CUDA OCR 加速版` 或 `完整 CUDA 版`），并检查最新 Release 的 `update.json`。`update.json` 保留顶层 `version` / `zip` / `sha256` 字段以兼容旧版，同时声明各模块化包（`packages`）与各安装变体（`variants`）及其差分补丁清单（`diffs`）。
+- **多版本识别与差分增量更新**：当前应用版本 **1.3.0**（见 exe 文件属性 / 窗口标题）。启动时会根据程序目录中的运行时自动识别当前安装变体（`标准版 (CPU + Vulkan)`、`CUDA VLM 加速版`、`CUDA OCR 加速版` 或 `完整 CUDA 版`），并检查最新 Release 的 `update.json`。`update.json` 保留顶层 `version` / `zip` / `sha256` 字段以兼容旧版，同时声明各模块化包（`packages`）与各安装变体（`variants`）及其差分补丁清单（`diffs`）。
   - **优先差分增量更新**：若发布清单中包含与当前安装版本和变体匹配的差分包（`Snap2Excel-PP-diff-<旧版本>-to-<新版本>-<变体>.zip`），程序只下载变更文件与 S2ED 二进制差分补丁，校验基准文件与还原结果的 SHA-256 后暂存到 `update\staging\`，未变更的 ONNX Runtime / OpenVINO / DirectML / CUDA / llama 运行时 DLL 保持不动。
   - **自动回退对应完整包**：若跨版本升级或本地基准文件被修改导致差分校验不匹配，程序会自动切换为当前变体对应的完整包组合（如 `完整 CUDA 版` 依次合并主包 + CUDA OCR + CUDA VLM），不会用 CPU 版组件覆盖已安装的 CUDA 扩展。
   - **无感替换**：暂存完成后，点击「立即重启并更新」或在**正常退出时**由自动生成的脚本将 `update\staging\` 覆盖到程序目录，并按需清理已移除的旧文件（`update\delete.txt`）。

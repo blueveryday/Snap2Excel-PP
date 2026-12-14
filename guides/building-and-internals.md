@@ -149,7 +149,7 @@ Snap2Excel-PP/
 │   ├── models.json          # 模型清单（ModelScope ONNX 权重、size、sha256、VLM 下载源）
 │   ├── pipeline.json        # 流水线生效参数
 │   ├── config.json          # 算法 / 模型下拉选项、OCR 来源、更新仓库配置
-│   ├── app_version.h        # 版本号唯一来源（1.2.0）
+│   ├── app_version.h        # 版本号唯一来源（1.3.0）
 │   ├── app.manifest         # UTF-8 活动代码页 / 兼容性清单
 │   ├── app.rc / app.ico     # 窗口与可执行文件图标（GUI 与 CLI 共用）
 │   └── resource.h           # 资源 ID 定义

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version without leading v (e.g. 1.2.0)"
+        description: "Version without leading v (e.g. 1.3.0)"
         required: true
-        default: "1.2.0"
+        default: "1.3.0"
       publish:
         description: "Publish the release (otherwise create a draft)"
         type: boolean
@@ -86,6 +86,7 @@ jobs:
           key: opencv-5.0.0-static-v1
 
       - name: Ensure NASM
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
         shell: cmd
         run: where nasm || choco install nasm -y --no-progress
 
@@ -99,7 +100,17 @@ jobs:
           rmdir /s /q opencv-5.0.0\build
           del opencv.zip
 
-      - name: Provision Paddle CPU runtime
+      - name: Cache ONNX Runtime & OpenVINO runtimes
+        id: cache-ort-ov
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/onnxruntime
+            third_party/openvino
+          key: ort-dml-1.24.4-dml-1.15.4-ov-2026.3.1-v1
+
+      - name: Provision ONNX Runtime & OpenVINO runtimes
+        if: steps.cache-ort-ov.outputs.cache-hit != 'true'
         shell: cmd
         run: python scripts\fetch_build_deps.py
 
@@ -130,16 +141,16 @@ jobs:
           call build_gui.bat
           if errorlevel 1 exit /b 1
 
-      - name: Cache CUDA OCR runtime
+      - name: Cache CUDA 12 OCR runtime
         id: cache-cuda-ocr
         uses: actions/cache@v4
         with:
           path: |
-            out/cuda_paddle/paddle-gpu-lib
-            out/cuda_paddle/runtime
-          key: cuda-ocr-11.8-cudnn8.9.7-v1
+            out/cuda_ort/ort-gpu-lib
+            out/cuda_ort/runtime
+          key: cuda-ocr-ort1.24.4-cu12.8-cudnn9.8-v1
 
-      - name: Provision CUDA OCR runtime
+      - name: Provision CUDA 12 OCR runtime
         if: steps.cache-cuda-ocr.outputs.cache-hit != 'true'
         shell: cmd
         run: python scripts\fetch_cuda_ocr.py
@@ -170,8 +181,8 @@ jobs:
           set "DIFF_ARGS="
           if exist build\prev-release\Snap2Excel-PP-win64.zip set "DIFF_ARGS=--prev-release-dir build\prev-release"
           python scripts\package_release.py ^
-            --paddle-gpu-lib out\cuda_paddle\paddle-gpu-lib ^
-            --cuda-runtime out\cuda_paddle\runtime ^
+            --ort-gpu-lib out\cuda_ort\ort-gpu-lib ^
+            --cuda-runtime out\cuda_ort\runtime ^
             --llama-cuda-dir build\llama-cuda %DIFF_ARGS%
           if errorlevel 1 exit /b 1
           if exist build\prev-release rmdir /s /q build\prev-release
