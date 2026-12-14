@@ -1575,7 +1575,71 @@ void fillBlankRec(const cv::Mat& bgr, const std::vector<Poly4x2>& cwPolygons,
       cellBoxMap[static_cast<int>(i)].push_back(std::move(emptyItem));
       continue;
     }
-    crops.push_back(crop.clone());
+    // Tighten tall/wide blank-cell crops around compact interior ink (e.g. a single "/" or "-"
+    // centered in a 73x92 merged cell). Without tightening, resizing the full cell down to 48px
+    // height shrinks a 6x15 slash to ~3x7 pixels so the CTC recognizer drops it.
+    cv::Mat recCrop = crop;
+    if (crop.rows > 26 && crop.cols > 12) {
+      cv::Mat gray;
+      if (crop.channels() == 3)
+        cv::cvtColor(crop, gray, cv::COLOR_BGR2GRAY);
+      else if (crop.channels() == 4)
+        cv::cvtColor(crop, gray, cv::COLOR_BGRA2GRAY);
+      else
+        gray = crop;
+      const int marginX = std::min(3, crop.cols / 6);
+      const int marginY = std::min(3, crop.rows / 6);
+      int hist[256] = {};
+      int bgTotal = 0;
+      for (int r = marginY; r < crop.rows - marginY; ++r) {
+        const uchar* gp = gray.ptr<uchar>(r);
+        for (int c = marginX; c < crop.cols - marginX; ++c) {
+          ++hist[gp[c]];
+          ++bgTotal;
+        }
+      }
+      int bgVal = 255;
+      if (bgTotal > 0) {
+        int acc = 0;
+        const int target = (bgTotal * 3) / 4;  // 75th percentile = cell paper background
+        for (int v = 0; v < 256; ++v) {
+          acc += hist[v];
+          if (acc >= target) {
+            bgVal = v;
+            break;
+          }
+        }
+      }
+      int ix0 = crop.cols, iy0 = crop.rows, ix1 = -1, iy1 = -1, inkCnt = 0;
+      for (int r = marginY; r < crop.rows - marginY; ++r) {
+        const uchar* gp = gray.ptr<uchar>(r);
+        for (int c = marginX; c < crop.cols - marginX; ++c) {
+          if (bgVal - (int)gp[c] >= 42) {
+            ix0 = std::min(ix0, c);
+            iy0 = std::min(iy0, r);
+            ix1 = std::max(ix1, c);
+            iy1 = std::max(iy1, r);
+            ++inkCnt;
+          }
+        }
+      }
+      if (inkCnt >= 4 && ix1 >= ix0 && iy1 >= iy0) {
+        const int inkW = ix1 - ix0 + 1;
+        const int inkH = iy1 - iy0 + 1;
+        if (inkH >= 4 && inkW >= 2 && (inkH * 10 < crop.rows * 7)) {
+          const int padY = std::clamp(inkH / 3, 4, 10);
+          const int padX = std::clamp(std::max(inkH / 2, 6), 6, 16);
+          const int cx0 = std::max(0, ix0 - padX);
+          const int cy0 = std::max(0, iy0 - padY);
+          const int cx1 = std::min(crop.cols, ix1 + 1 + padX);
+          const int cy1 = std::min(crop.rows, iy1 + 1 + padY);
+          if (cx1 > cx0 && cy1 > cy0) {
+            recCrop = crop(cv::Rect(cx0, cy0, cx1 - cx0, cy1 - cy0));
+          }
+        }
+      }
+    }
+    crops.push_back(recCrop.clone());
     cellIndices.push_back(static_cast<int>(i));
   }
 
