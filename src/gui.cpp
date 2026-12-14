@@ -865,6 +865,13 @@ enum class IconKind {
   Keyboard,
   Document,
   PanelLeft,
+  Sparkles,
+  Eraser,
+  Crop,
+  RotateCw,
+  Undo,
+  Stamp,
+  Compare,
 };
 
 struct ExportOptionMeta {
@@ -937,9 +944,13 @@ struct Layout {
   D2D1_RECT_F previewPdfBar{};
   D2D1_RECT_F previewPdfRangeLabel{};
   D2D1_RECT_F previewEditBar{};
+  D2D1_RECT_F previewEditModeTrack{};
   D2D1_RECT_F previewEditTolLabel{};
   D2D1_RECT_F previewEditSlider{};
+  D2D1_RECT_F previewEditBrushBadge{};
   D2D1_RECT_F previewEditHint{};
+  float previewEditDiv1X = 0.0f;
+  float previewEditDiv2X = 0.0f;
   D2D1_RECT_F previewComparePill{};
   D2D1_RECT_F previewSmartBanner{};
   D2D1_RECT_F previewSmartApplyBtn{};
@@ -2389,6 +2400,146 @@ void drawIcon(IconKind kind, float cx, float cy, float size, const D2D1_COLOR_F&
                       g->brush, sw, st);
       break;
     }
+    case IconKind::Sparkles: {
+      // Crisp 4-point star + tiny accent star (smart cleanup / magic wand motif).
+      auto drawStar = [&](float sx, float sy, float r) {
+        ID2D1PathGeometry* geo = nullptr;
+        if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+          ID2D1GeometrySink* sink = nullptr;
+          if (SUCCEEDED(geo->Open(&sink))) {
+            const float c = r * 0.26f;
+            sink->BeginFigure(D2D1::Point2F(sx, sy - r), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(sx + c, sy - c),
+                                                                  D2D1::Point2F(sx + r, sy)));
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(sx + c, sy + c),
+                                                                  D2D1::Point2F(sx, sy + r)));
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(sx - c, sy + c),
+                                                                  D2D1::Point2F(sx - r, sy)));
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(sx - c, sy - c),
+                                                                  D2D1::Point2F(sx, sy - r)));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            g->dc->DrawGeometry(geo, g->brush, sw * 0.95f, st);
+            release(sink);
+          }
+          release(geo);
+        }
+      };
+      drawStar(cx - h * 0.16f, cy + h * 0.08f, h * 0.68f);
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.52f, cy - h * 0.78f),
+                      D2D1::Point2F(cx + h * 0.52f, cy - h * 0.30f), g->brush, sw * 0.9f, st);
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.28f, cy - h * 0.54f),
+                      D2D1::Point2F(cx + h * 0.76f, cy - h * 0.54f), g->brush, sw * 0.9f, st);
+      break;
+    }
+    case IconKind::Eraser: {
+      // Tilted Fluent eraser block resting on a subtle baseline.
+      D2D1_POINT_2F p0 = D2D1::Point2F(cx - h * 0.10f, cy - h * 0.74f);
+      D2D1_POINT_2F p1 = D2D1::Point2F(cx + h * 0.78f, cy - h * 0.06f);
+      D2D1_POINT_2F p2 = D2D1::Point2F(cx + h * 0.12f, cy + h * 0.74f);
+      D2D1_POINT_2F p3 = D2D1::Point2F(cx - h * 0.42f, cy + h * 0.74f);
+      D2D1_POINT_2F p4 = D2D1::Point2F(cx - h * 0.78f, cy + h * 0.30f);
+      g->dc->DrawLine(p0, p1, g->brush, sw, st);
+      g->dc->DrawLine(p1, p2, g->brush, sw, st);
+      g->dc->DrawLine(p2, p3, g->brush, sw, st);
+      g->dc->DrawLine(p3, p4, g->brush, sw, st);
+      g->dc->DrawLine(p4, p0, g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - h * 0.44f, cy - h * 0.22f),
+                      D2D1::Point2F(cx + h * 0.40f, cy + h * 0.42f), g->brush, sw * 0.9f, st);
+      g->dc->DrawLine(D2D1::Point2F(cx + h * 0.12f, cy + h * 0.74f),
+                      D2D1::Point2F(cx + h * 0.84f, cy + h * 0.74f), g->brush, sw, st);
+      break;
+    }
+    case IconKind::Crop: {
+      // Classic interlocking crop L-brackets.
+      const float o = h * 0.48f;
+      const float ext = h * 0.84f;
+      g->dc->DrawLine(D2D1::Point2F(cx - o, cy - ext), D2D1::Point2F(cx - o, cy + o), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - o, cy + o), D2D1::Point2F(cx + ext, cy + o), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx - ext, cy - o), D2D1::Point2F(cx + o, cy - o), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx + o, cy - o), D2D1::Point2F(cx + o, cy + ext), g->brush, sw, st);
+      break;
+    }
+    case IconKind::RotateCw: {
+      // Open clockwise circular arc with crisp arrowhead.
+      const float r = h * 0.68f;
+      const float a1 = 150.0f * kPi / 180.0f;
+      const float a2 = -30.0f * kPi / 180.0f;
+      ID2D1PathGeometry* geo = nullptr;
+      if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+          sink->BeginFigure(D2D1::Point2F(cx + r * std::cos(a1), cy + r * std::sin(a1)),
+                            D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(cx + r * std::cos(a2), cy + r * std::sin(a2)),
+                                        D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                        D2D1_ARC_SIZE_LARGE));
+          sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          sink->Close();
+          g->dc->DrawGeometry(geo, g->brush, sw, st);
+          release(sink);
+        }
+        release(geo);
+      }
+      const float ex = cx + r * std::cos(a2);
+      const float ey = cy + r * std::sin(a2);
+      g->dc->DrawLine(D2D1::Point2F(ex, ey), D2D1::Point2F(ex - h * 0.42f, ey - h * 0.02f),
+                      g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(ex, ey), D2D1::Point2F(ex + h * 0.06f, ey - h * 0.44f),
+                      g->brush, sw, st);
+      break;
+    }
+    case IconKind::Undo: {
+      // Curved left-pointing undo arrow.
+      const float yT = cy - h * 0.28f;
+      const float yB = cy + h * 0.56f;
+      const float xL = cx - h * 0.72f;
+      const float xR = cx + h * 0.66f;
+      g->dc->DrawLine(D2D1::Point2F(xL, yT), D2D1::Point2F(cx + h * 0.22f, yT), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xL, yT), D2D1::Point2F(xL + h * 0.38f, yT - h * 0.36f),
+                      g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(xL, yT), D2D1::Point2F(xL + h * 0.38f, yT + h * 0.36f),
+                      g->brush, sw, st);
+      ID2D1PathGeometry* geo = nullptr;
+      if (SUCCEEDED(g->d2dFactory->CreatePathGeometry(&geo))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(geo->Open(&sink))) {
+          const float r = (yB - yT) * 0.5f;
+          sink->BeginFigure(D2D1::Point2F(cx + h * 0.22f, yT), D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(cx + h * 0.22f, yB), D2D1::SizeF(r, r), 0.0f,
+                                        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+          sink->AddLine(D2D1::Point2F(cx - h * 0.32f, yB));
+          sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          sink->Close();
+          g->dc->DrawGeometry(geo, g->brush, sw, st);
+          release(sink);
+        }
+        release(geo);
+      }
+      (void)xR;
+      break;
+    }
+    case IconKind::Stamp: {
+      // Minimal circular seal with inner ring (red-stamp removal motif).
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.76f, h * 0.76f), g->brush, sw);
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), h * 0.36f, h * 0.36f), g->brush,
+                         sw * 0.85f);
+      break;
+    }
+    case IconKind::Compare: {
+      // Split-frame before/after icon.
+      D2D1_RECT_F box = D2D1::RectF(cx - h * 0.80f, cy - h * 0.66f, cx + h * 0.80f, cy + h * 0.66f);
+      g->dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 2.0f, 2.0f), g->brush, sw, st);
+      g->dc->DrawLine(D2D1::Point2F(cx, box.top - h * 0.16f),
+                      D2D1::Point2F(cx, box.bottom + h * 0.16f), g->brush, sw, st);
+      D2D1_RECT_F half = D2D1::RectF(box.left + 1.5f, box.top + 1.5f, cx - 1.0f, box.bottom - 1.5f);
+      D2D1_COLOR_F tint = color;
+      tint.a *= 0.28f;
+      setBrush(tint);
+      g->dc->FillRectangle(half, g->brush);
+      setBrush(color);
+      break;
+    }
     default:
       break;
   }
@@ -2715,8 +2866,8 @@ void initControls() {
   setTip(kCtrlCopyTable, L"复制整张表格，可直接 Ctrl+V 粘贴到 Excel / WPS");
   setTip(kCtrlExportXlsx, L"保存为标准 Excel (.xlsx) 工作簿文件");
   setTip(kCtrlSendToWps, L"直接写入当前打开的 WPS 表格并自动调整列宽");
-  addBtn(kCtrlTablePrev, L"<", BtnVariant::Subtle, IconKind::None);
-  addBtn(kCtrlTableNext, L">", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlTablePrev, L"", BtnVariant::Subtle, IconKind::ChevronLeft);
+  addBtn(kCtrlTableNext, L"", BtnVariant::Subtle, IconKind::ChevronRight);
   addBtn(kCtrlZoomOut, L"", BtnVariant::Subtle, IconKind::ZoomOut);
   addBtn(kCtrlZoomFit, L"适应", BtnVariant::Subtle, IconKind::None);
   addBtn(kCtrlZoom100, L"1:1", BtnVariant::Subtle, IconKind::None);
@@ -2749,25 +2900,31 @@ void initControls() {
   setTip(kCtrlTableZoomIn, L"放大结果 (Ctrl+滚轮 / Ctrl++)");
 
   // Interactive image cleanup & live preview controls
-  addChip(kCtrlEditToggle, L"清理",
-          L"打开图像清理：智能涂抹去水印/红章、强力橡皮擦、裁剪旋转并实时对比预览");
+  addBtn(kCtrlEditToggle, L"清理", BtnVariant::Subtle, IconKind::Sparkles);
+  setTip(kCtrlEditToggle,
+         L"打开图像清理：智能涂抹去水印/红章、强力橡皮擦、裁剪旋转并实时对比预览");
   addChip(kCtrlEditModeSmart, L"智能消除",
           L"[1] 涂抹水印或红/蓝章即可自动识别消除并保护黑字；右键涂抹可恢复原图");
+  if (Ctrl* c = findCtrl(kCtrlEditModeSmart)) c->icon = IconKind::Sparkles;
   addChip(kCtrlEditModeErase, L"橡皮擦",
           L"[2] 直接用周围纸色涂抹擦除杂物、批注或页码；右键涂抹可恢复原图");
+  if (Ctrl* c = findCtrl(kCtrlEditModeErase)) c->icon = IconKind::Eraser;
   addChip(kCtrlEditModeCrop, L"裁剪",
           L"[3] 拖拽边角调整识别区域或旋转 90°，点「应用裁剪」立即生效");
+  if (Ctrl* c = findCtrl(kCtrlEditModeCrop)) c->icon = IconKind::Crop;
   addChip(kCtrlEditAutoRed, L"去红章", L"一键智能去红章（红通道还原被印章压住的黑字）");
+  if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) c->icon = IconKind::Stamp;
   addChip(kCtrlEditAutoWm, L"去水印", L"一键智能去除浅色/灰阶水印（保护正文和表格线）");
-  addBtn(kCtrlEditRotate, L"旋转 90°", BtnVariant::Subtle, IconKind::None);
+  if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) c->icon = IconKind::Sparkles;
+  addBtn(kCtrlEditRotate, L"旋转 90°", BtnVariant::Standard, IconKind::RotateCw);
   setTip(kCtrlEditRotate, L"顺时针旋转 90°");
-  addBtn(kCtrlEditCropApply, L"应用裁剪", BtnVariant::Accent, IconKind::None);
+  addBtn(kCtrlEditCropApply, L"应用裁剪", BtnVariant::Accent, IconKind::Check);
   setTip(kCtrlEditCropApply, L"应用当前裁剪与旋转结果 (Enter)");
   addBtn(kCtrlEditCropCancel, L"取消", BtnVariant::Subtle, IconKind::None);
   setTip(kCtrlEditCropCancel, L"放弃本次裁剪调整 (Esc)");
-  addBtn(kCtrlEditUndo, L"撤销", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlEditUndo, L"撤销", BtnVariant::Subtle, IconKind::Undo);
   setTip(kCtrlEditUndo, L"撤销上一步图像清理操作 (Ctrl+Z)");
-  addBtn(kCtrlEditReset, L"还原", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlEditReset, L"还原", BtnVariant::Subtle, IconKind::Reset);
   setTip(kCtrlEditReset, L"清空全部图像清理编辑，恢复原图");
   addChip(kCtrlEditPdfAll, L"全部页", L"将当前去章/去水印/旋转设置应用到所有待识别 PDF 页");
 }
@@ -2787,9 +2944,10 @@ void syncControlStates() {
   const bool tencent = sourceIsTencent();
   const bool cloud = paddleCloud || tencent;
 
-  setState(kCtrlOpenImage, !g->busy);
-  setState(kCtrlPasteImage, !g->busy);
-  setState(kCtrlClearImage, !g->busy && hasImg, hasImg);
+  const bool fullStageEdit = hasImg && g->editBarOpen;
+  setState(kCtrlOpenImage, !g->busy && !fullStageEdit, !fullStageEdit);
+  setState(kCtrlPasteImage, !g->busy && !fullStageEdit, !fullStageEdit);
+  setState(kCtrlClearImage, !g->busy && hasImg && !fullStageEdit, hasImg && !fullStageEdit);
   auto shortcutSuffix = [&](ShortcutId sid) -> std::wstring {
     if (g->shortcuts[sid].empty()) return L"";
     return L" (" + hotkeyToString(g->shortcuts[sid].mods, g->shortcuts[sid].vk) + L")";
@@ -2802,7 +2960,6 @@ void syncControlStates() {
   }
   const bool showSidebar = !g->sidebarCollapsed;
   const bool showAdv = showSidebar && g->advancedExpanded;
-  const bool fullStageEdit = hasImg && g->editBarOpen;
   const bool vlm = !tencent && algorithmUsesVlm();
   syncQuickModeFromUnderlying();
   setState(kCtrlComboQuickMode, !g->busy, showSidebar);
@@ -2943,9 +3100,10 @@ void syncControlStates() {
   const bool inCrop = showEditBar && g->editTool == AppState::EditTool::Crop;
   setState(kCtrlEditToggle, !g->busy && hasImg, hasImg);
   if (Ctrl* et = findCtrl(kCtrlEditToggle)) {
-    et->checked = g->editBarOpen || hasEdits;
+    et->checked = !g->editBarOpen && hasEdits;
     et->variant = g->editBarOpen ? BtnVariant::Accent : BtnVariant::Subtle;
-    et->label = g->editBarOpen ? L"完成编辑" : (hasEdits ? L"清理●" : L"清理");
+    et->icon = g->editBarOpen ? IconKind::Check : IconKind::Sparkles;
+    et->label = g->editBarOpen ? L"完成编辑" : L"清理";
   }
   setState(kCtrlEditModeSmart, !g->busy && showEditBar, showEditBar);
   setState(kCtrlEditModeErase, !g->busy && showEditBar, showEditBar);
@@ -3174,8 +3332,8 @@ void layoutUI() {
         }
         cy += 29.0f + 6.0f;
       }
-      const float chipGap = 5.0f;
-      const float chipH = 24.0f;
+      const float chipGap = 6.0f;
+      const float chipH = 25.0f;
       const float chipW3 = (innerW - 2.0f * chipGap) / 3.0f;
       for (int i = 0; i < kEnhanceItemCount; ++i) {
         const int row = i / 3, col = i % 3;
@@ -3343,110 +3501,193 @@ void layoutUI() {
     g->layout.previewPdfBar = D2D1::RectF(0, 0, 0, 0);
   }
   float editBarH = 0.0f;
+  g->layout.previewEditModeTrack = D2D1::RectF(0, 0, 0, 0);
+  g->layout.previewEditTolLabel = D2D1::RectF(0, 0, 0, 0);
+  g->layout.previewEditSlider = D2D1::RectF(0, 0, 0, 0);
+  g->layout.previewEditBrushBadge = D2D1::RectF(0, 0, 0, 0);
+  g->layout.previewEditHint = D2D1::RectF(0, 0, 0, 0);
+  g->layout.previewEditDiv1X = 0.0f;
+  g->layout.previewEditDiv2X = 0.0f;
   if (hasImg && g->editBarOpen) {
     const float ebTop = ry + cardHdrH + pdfBarH;
-    const float ebL = midL + 10.0f;
-    const float ebR = midR - 10.0f;
-    const float ebAvailW = std::max(160.0f, ebR - ebL);
-    editBarH = 68.0f;
+    const float ebL = midL + 12.0f;
+    const float ebR = midR - 12.0f;
+    const float ebAvailW = std::max(220.0f, ebR - ebL);
+    const bool singleRow = (ebAvailW >= 680.0f);
+    const bool compact = (ebAvailW < 450.0f);
+    editBarH = singleRow ? 46.0f : 76.0f;
     g->layout.previewEditBar = D2D1::RectF(midL + 1.0f, ebTop, midR - 1.0f, ebTop + editBarH);
 
-    // Row 1: 3 Primary Modes (left) + Undo / Reset / PDF All (right) — never overflows.
-    const float r1T = ebTop + 6.0f;
-    const float r1B = r1T + 25.0f;
-    const bool compact = ebAvailW < 420.0f;
-    const float gap = 5.0f;
-    float x = ebL;
-    auto placeR1Left = [&](int id, const wchar_t* full, const wchar_t* shortLbl, float wFull,
-                           float wShort) {
+    // Segmented mode track: [ SmartBrush | EraseBrush | Crop ]
+    const float segTrackH = 30.0f;
+    const float r1MidY = singleRow ? (ebTop + editBarH * 0.5f) : (ebTop + 21.0f);
+    const float r1T = r1MidY - 13.0f;
+    const float r1B = r1MidY + 13.0f;
+    const float segPad = 3.0f;
+    const float segGap = 2.0f;
+    const float wSmart = compact ? 62.0f : 82.0f;
+    const float wErase = compact ? 58.0f : 72.0f;
+    const float wCrop = compact ? 52.0f : 62.0f;
+    const float trackW = segPad * 2.0f + wSmart + wErase + wCrop + segGap * 2.0f;
+    g->layout.previewEditModeTrack =
+        D2D1::RectF(ebL, r1MidY - segTrackH * 0.5f, ebL + trackW, r1MidY + segTrackH * 0.5f);
+    float sx = ebL + segPad;
+    const float segT = g->layout.previewEditModeTrack.top + segPad;
+    const float segB = g->layout.previewEditModeTrack.bottom - segPad;
+    auto placeModeSeg = [&](int id, const wchar_t* full, const wchar_t* shortLbl, float w) {
       if (Ctrl* c = findCtrl(id); c && c->visible) {
         c->label = compact ? shortLbl : full;
-        const float w = compact ? wShort : wFull;
-        c->rect = D2D1::RectF(x, r1T, std::min(ebR, x + w), r1B);
-        x += w + gap;
+        c->rect = D2D1::RectF(sx, segT, sx + w, segB);
+        sx += w + segGap;
       }
     };
-    placeR1Left(kCtrlEditModeSmart, L"智能消除", L"消除", 68.0f, 44.0f);
-    placeR1Left(kCtrlEditModeErase, L"橡皮擦", L"橡皮", 56.0f, 44.0f);
-    placeR1Left(kCtrlEditModeCrop, L"裁剪", L"裁剪", 48.0f, 42.0f);
+    placeModeSeg(kCtrlEditModeSmart, L"智能消除", L"消除", wSmart);
+    placeModeSeg(kCtrlEditModeErase, L"橡皮擦", L"橡皮", wErase);
+    placeModeSeg(kCtrlEditModeCrop, L"裁剪", L"裁剪", wCrop);
 
-    float rx1 = ebR;
-    auto placeR1Right = [&](int id, const wchar_t* full, const wchar_t* shortLbl, float wFull,
-                            float wShort) {
-      if (Ctrl* c = findCtrl(id); c && c->visible) {
-        c->label = compact ? shortLbl : full;
-        const float w = compact ? wShort : wFull;
-        c->rect = D2D1::RectF(rx1 - w, r1T, rx1, r1B);
-        rx1 -= (w + gap);
-      }
-    };
-    if (g->pdfPageCount > 1) {
-      placeR1Right(kCtrlEditPdfAll, L"全部页", L"全页", 54.0f, 38.0f);
-    }
-    placeR1Right(kCtrlEditReset, L"还原", L"还原", 42.0f, 36.0f);
-    placeR1Right(kCtrlEditUndo, L"撤销", L"撤销", 42.0f, 36.0f);
+    const float gap = 6.0f;
+    const float btnWUndo = compact ? 48.0f : 58.0f;
+    const float btnWReset = compact ? 48.0f : 58.0f;
+    const float btnWPdfAll = compact ? 46.0f : 58.0f;
 
-    // Row 2: Context-aware controls for the active mode only.
-    const float r2T = r1B + 6.0f;
-    const float r2B = r2T + 25.0f;
-    g->layout.previewEditTolLabel = D2D1::RectF(0, 0, 0, 0);
-    g->layout.previewEditSlider = D2D1::RectF(0, 0, 0, 0);
-    g->layout.previewEditHint = D2D1::RectF(0, 0, 0, 0);
-    if (g->editTool == AppState::EditTool::Crop) {
-      float x2 = ebL;
-      if (Ctrl* c = findCtrl(kCtrlEditRotate)) {
-        c->label = compact ? L"90°" : L"旋转 90°";
-        const float w = compact ? 44.0f : 68.0f;
-        c->rect = D2D1::RectF(x2, r2T, x2 + w, r2B);
-        x2 += w + gap;
-      }
-      float rx2 = ebR;
-      if (Ctrl* c = findCtrl(kCtrlEditCropApply)) {
-        c->label = compact ? L"应用" : L"应用裁剪";
-        const float w = compact ? 52.0f : 72.0f;
-        c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
-        rx2 -= (w + gap);
-      }
-      if (Ctrl* c = findCtrl(kCtrlEditCropCancel)) {
-        const float w = 46.0f;
-        c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
-        rx2 -= (w + gap);
-      }
-      if (rx2 - x2 >= 56.0f) {
-        g->layout.previewEditHint = D2D1::RectF(x2 + 4.0f, r2T, rx2, r2B);
+    if (singleRow) {
+      // Right-anchored utility actions: [Undo] [Reset] ([PdfAll])
+      float erx = ebR;
+      auto placeRight = [&](int id, const wchar_t* lbl, float w) {
+        if (Ctrl* c = findCtrl(id); c && c->visible) {
+          c->label = lbl;
+          c->rect = D2D1::RectF(erx - w, r1T, erx, r1B);
+          erx -= (w + gap);
+        }
+      };
+      if (g->pdfPageCount > 1) placeRight(kCtrlEditPdfAll, L"全部页", btnWPdfAll);
+      placeRight(kCtrlEditReset, L"还原", btnWReset);
+      placeRight(kCtrlEditUndo, L"撤销", btnWUndo);
+
+      float x = g->layout.previewEditModeTrack.right + 10.0f;
+      g->layout.previewEditDiv1X = x;
+      x += 11.0f;
+
+      if (g->editTool == AppState::EditTool::Crop) {
+        if (Ctrl* c = findCtrl(kCtrlEditRotate)) {
+          c->label = L"旋转 90°";
+          c->rect = D2D1::RectF(x, r1T, x + 82.0f, r1B);
+          x += 82.0f + 10.0f;
+        }
+        erx -= 4.0f;
+        g->layout.previewEditDiv2X = erx;
+        erx -= 11.0f;
+        if (Ctrl* c = findCtrl(kCtrlEditCropApply)) {
+          c->label = L"应用裁剪";
+          c->rect = D2D1::RectF(erx - 84.0f, r1T, erx, r1B);
+          erx -= (84.0f + gap);
+        }
+        if (Ctrl* c = findCtrl(kCtrlEditCropCancel)) {
+          c->label = L"取消";
+          c->rect = D2D1::RectF(erx - 48.0f, r1T, erx, r1B);
+          erx -= (48.0f + gap);
+        }
+        if (erx - x >= 90.0f) {
+          g->layout.previewEditHint = D2D1::RectF(x, r1T, erx, r1B);
+        }
+      } else {
+        g->layout.previewEditTolLabel = D2D1::RectF(x, r1T, x + 30.0f, r1B);
+        x += 34.0f;
+        const float sliderW = std::clamp(ebAvailW * 0.14f, 88.0f, 132.0f);
+        g->layout.previewEditSlider = D2D1::RectF(x, r1T, x + sliderW, r1B);
+        x += sliderW + 6.0f;
+        g->layout.previewEditBrushBadge = D2D1::RectF(x, r1MidY - 10.0f, x + 28.0f, r1MidY + 10.0f);
+        x += 28.0f + 10.0f;
+        if (g->editTool == AppState::EditTool::SmartBrush) {
+          g->layout.previewEditDiv2X = x;
+          x += 11.0f;
+          const float autoW = (ebAvailW >= 820.0f) ? 88.0f : 72.0f;
+          const bool longAuto = (ebAvailW >= 820.0f);
+          if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) {
+            c->label = longAuto ? L"一键去红章" : L"去红章";
+            c->rect = D2D1::RectF(x, r1T, x + autoW, r1B);
+            x += autoW + gap;
+          }
+          if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) {
+            c->label = longAuto ? L"一键去水印" : L"去水印";
+            c->rect = D2D1::RectF(x, r1T, x + autoW, r1B);
+            x += autoW + 10.0f;
+          }
+        }
+        if (erx - x >= 110.0f) {
+          g->layout.previewEditHint = D2D1::RectF(x, r1T, erx - 4.0f, r1B);
+        }
       }
     } else {
-      float x2 = ebL;
-      const float lblW = 54.0f;
-      g->layout.previewEditTolLabel = D2D1::RectF(x2, r2T, x2 + lblW, r2B);
-      x2 += lblW + 4.0f;
-      const float sliderW = std::clamp(ebAvailW * 0.28f, 76.0f, 132.0f);
-      g->layout.previewEditSlider = D2D1::RectF(x2, r2T, x2 + sliderW, r2B);
-      x2 += sliderW + 10.0f;
-      float rx2 = ebR;
-      if (g->editTool == AppState::EditTool::SmartBrush) {
-        if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) {
-          c->label = compact ? L"去水印" : L"一键去水印";
-          const float w = compact ? 54.0f : 76.0f;
+      // Compact 2-row layout for narrow widths
+      float rx1 = ebR;
+      auto placeR1Right = [&](int id, const wchar_t* full, const wchar_t* shortLbl, float w) {
+        if (Ctrl* c = findCtrl(id); c && c->visible) {
+          c->label = compact ? shortLbl : full;
+          c->rect = D2D1::RectF(rx1 - w, r1T, rx1, r1B);
+          rx1 -= (w + gap);
+        }
+      };
+      if (g->pdfPageCount > 1) placeR1Right(kCtrlEditPdfAll, L"全部页", L"全页", btnWPdfAll);
+      placeR1Right(kCtrlEditReset, L"还原", L"还原", btnWReset);
+      placeR1Right(kCtrlEditUndo, L"撤销", L"撤销", btnWUndo);
+
+      const float r2MidY = ebTop + 56.0f;
+      const float r2T = r2MidY - 13.0f;
+      const float r2B = r2MidY + 13.0f;
+      if (g->editTool == AppState::EditTool::Crop) {
+        float x2 = ebL;
+        if (Ctrl* c = findCtrl(kCtrlEditRotate)) {
+          c->label = compact ? L"90°" : L"旋转 90°";
+          const float w = compact ? 54.0f : 82.0f;
+          c->rect = D2D1::RectF(x2, r2T, x2 + w, r2B);
+          x2 += w + gap;
+        }
+        float rx2 = ebR;
+        if (Ctrl* c = findCtrl(kCtrlEditCropApply)) {
+          c->label = compact ? L"应用" : L"应用裁剪";
+          const float w = compact ? 60.0f : 84.0f;
           c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
           rx2 -= (w + gap);
         }
-        if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) {
-          c->label = compact ? L"去红章" : L"一键去红章";
-          const float w = compact ? 54.0f : 76.0f;
-          c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
-          rx2 -= (w + gap);
+        if (Ctrl* c = findCtrl(kCtrlEditCropCancel)) {
+          c->label = L"取消";
+          c->rect = D2D1::RectF(rx2 - 48.0f, r2T, rx2, r2B);
+          rx2 -= (48.0f + gap);
         }
-      }
-      if (rx2 - x2 >= 60.0f) {
-        g->layout.previewEditHint = D2D1::RectF(x2, r2T, rx2, r2B);
+        if (rx2 - x2 >= 70.0f) {
+          g->layout.previewEditHint = D2D1::RectF(x2 + 4.0f, r2T, rx2, r2B);
+        }
+      } else {
+        float x2 = ebL;
+        g->layout.previewEditTolLabel = D2D1::RectF(x2, r2T, x2 + 30.0f, r2B);
+        x2 += 34.0f;
+        const float sliderW = std::clamp(ebAvailW * 0.24f, 76.0f, 124.0f);
+        g->layout.previewEditSlider = D2D1::RectF(x2, r2T, x2 + sliderW, r2B);
+        x2 += sliderW + 6.0f;
+        g->layout.previewEditBrushBadge = D2D1::RectF(x2, r2MidY - 10.0f, x2 + 28.0f, r2MidY + 10.0f);
+        x2 += 28.0f + 10.0f;
+        float rx2 = ebR;
+        if (g->editTool == AppState::EditTool::SmartBrush) {
+          const float wAuto = compact ? 68.0f : 86.0f;
+          if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) {
+            c->label = compact ? L"去水印" : L"一键去水印";
+            c->rect = D2D1::RectF(rx2 - wAuto, r2T, rx2, r2B);
+            rx2 -= (wAuto + gap);
+          }
+          if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) {
+            c->label = compact ? L"去红章" : L"一键去红章";
+            c->rect = D2D1::RectF(rx2 - wAuto, r2T, rx2, r2B);
+            rx2 -= (wAuto + gap);
+          }
+        }
+        if (rx2 - x2 >= 80.0f) {
+          g->layout.previewEditHint = D2D1::RectF(x2, r2T, rx2, r2B);
+        }
       }
     }
   } else {
     g->layout.previewEditBar = D2D1::RectF(0, 0, 0, 0);
-    g->layout.previewEditTolLabel = D2D1::RectF(0, 0, 0, 0);
-    g->layout.previewEditSlider = D2D1::RectF(0, 0, 0, 0);
-    g->layout.previewEditHint = D2D1::RectF(0, 0, 0, 0);
   }
   g->layout.previewCanvas =
       D2D1::RectF(midL + 1.0f, ry + cardHdrH + pdfBarH + editBarH, midR - 1.0f, botY - 1.0f);
@@ -3487,34 +3728,43 @@ void layoutUI() {
       c->rect = D2D1::RectF(btnL + btnW + btnGap, by1, btnL + btnRowW, by2);
     }
   } else {
-    // Loaded state: blend Open / Paste / Clear into previewHeader as subtle Fluent actions.
-    const float hy1 = ry + 8.0f;
-    const float hy2 = ry + cardHdrH - 8.0f;
+    // Loaded state: focused "Done" CTA in full-stage edit mode, or subtle Fluent actions normally.
+    const float hy1 = ry + 7.0f;
+    const float hy2 = ry + cardHdrH - 7.0f;
     float hx = midR - 10.0f;
-    if (Ctrl* c = findCtrl(kCtrlClearImage)) {
-      c->rect = D2D1::RectF(hx - 26.0f, hy1, hx, hy2);
-      hx -= 26.0f;
-    }
-    g->layout.previewActionDividerX = hx - 6.0f;
-    hx -= 12.0f;
-    const bool fullLbl = (previewW >= 360.0f);
-    const bool shortLbl = (!fullLbl && previewW >= 290.0f);
-    const float actW = fullLbl ? 82.0f : (shortLbl ? 56.0f : 28.0f);
-    if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
-      c->variant = BtnVariant::Subtle;
-      c->label = fullLbl ? L"粘贴截图" : (shortLbl ? L"粘贴" : L"");
-      c->rect = D2D1::RectF(hx - actW, hy1, hx, hy2);
-      hx -= (actW + 4.0f);
-    }
-    if (Ctrl* c = findCtrl(kCtrlOpenImage)) {
-      c->variant = BtnVariant::Subtle;
-      c->label = fullLbl ? L"打开文件" : (shortLbl ? L"打开" : L"");
-      c->rect = D2D1::RectF(hx - actW, hy1, hx, hy2);
-      hx -= (actW + 6.0f);
-    }
-    if (Ctrl* c = findCtrl(kCtrlEditToggle)) {
-      const float editW = g->imageCleanup.isActive() ? 58.0f : 48.0f;
-      c->rect = D2D1::RectF(hx - editW, hy1, hx, hy2);
+    if (fullStageEdit) {
+      g->layout.previewActionDividerX = 0.0f;
+      if (Ctrl* c = findCtrl(kCtrlEditToggle)) {
+        const float doneW = 92.0f;
+        c->rect = D2D1::RectF(hx - doneW, hy1, hx, hy2);
+      }
+    } else {
+      if (Ctrl* c = findCtrl(kCtrlClearImage)) {
+        c->rect = D2D1::RectF(hx - 28.0f, hy1, hx, hy2);
+        hx -= 28.0f;
+      }
+      g->layout.previewActionDividerX = hx - 6.0f;
+      hx -= 12.0f;
+      const bool fullLbl = (previewW >= 380.0f);
+      const bool shortLbl = (!fullLbl && previewW >= 300.0f);
+      const float actW = fullLbl ? 82.0f : (shortLbl ? 58.0f : 28.0f);
+      if (Ctrl* c = findCtrl(kCtrlPasteImage)) {
+        c->variant = BtnVariant::Subtle;
+        c->label = fullLbl ? L"粘贴截图" : (shortLbl ? L"粘贴" : L"");
+        c->rect = D2D1::RectF(hx - actW, hy1, hx, hy2);
+        hx -= (actW + 4.0f);
+      }
+      if (Ctrl* c = findCtrl(kCtrlOpenImage)) {
+        c->variant = BtnVariant::Subtle;
+        c->label = fullLbl ? L"打开文件" : (shortLbl ? L"打开" : L"");
+        c->rect = D2D1::RectF(hx - actW, hy1, hx, hy2);
+        hx -= (actW + 6.0f);
+      }
+      if (Ctrl* c = findCtrl(kCtrlEditToggle)) {
+        const float editW = (previewW >= 290.0f) ? 62.0f : 30.0f;
+        c->label = (previewW >= 290.0f) ? L"清理" : L"";
+        c->rect = D2D1::RectF(hx - editW, hy1, hx, hy2);
+      }
     }
 
     // Floating bottom-center zoom capsule (+ PDF page capsule when multi-page) inside previewCanvas.
@@ -6388,7 +6638,9 @@ void paintPreviewCard() {
   const float effectiveScale = activeBmp ? currentPreviewScale(canvas) : 1.0f;
   const int zoomPct = std::max(1, (int)std::lround(effectiveScale * 100.0f));
 
-  drawText(g->pdfPageCount > 0 ? L"PDF 预览" : L"图片预览", g->fmtSection,
+  const wchar_t* hdrTitle =
+      g->editBarOpen ? L"图像清理" : (g->pdfPageCount > 0 ? L"PDF 预览" : L"图片预览");
+  drawText(hdrTitle, g->fmtSection,
            D2D1::RectF(hdr.left + 14.0f, hdr.top, hdr.left + 86.0f, hdr.bottom),
            g->theme.textPrimary);
   if (g->imgPixelW > 0 && g->imgPixelH > 0) {
@@ -6457,10 +6709,24 @@ void paintPreviewCard() {
     const D2D1_RECT_F& eb = g->layout.previewEditBar;
     setBrush(g->theme.cardFillSecondary);
     g->dc->FillRectangle(eb, g->brush);
+    if (g->layout.previewEditModeTrack.right > g->layout.previewEditModeTrack.left) {
+      fillRound(g->layout.previewEditModeTrack, kRadiusCtrl, g->theme.segTrackFill);
+      strokeRound(g->layout.previewEditModeTrack, kRadiusCtrl, 1.0f, g->theme.cardStroke);
+    }
+    const float divMidY =
+        (g->layout.previewEditModeTrack.top + g->layout.previewEditModeTrack.bottom) * 0.5f;
+    if (g->layout.previewEditDiv1X > eb.left) {
+      setBrush(g->theme.divider);
+      g->dc->DrawLine(D2D1::Point2F(g->layout.previewEditDiv1X, divMidY - 9.0f),
+                      D2D1::Point2F(g->layout.previewEditDiv1X, divMidY + 9.0f), g->brush, 1.0f);
+    }
+    if (g->layout.previewEditDiv2X > eb.left) {
+      setBrush(g->theme.divider);
+      g->dc->DrawLine(D2D1::Point2F(g->layout.previewEditDiv2X, divMidY - 9.0f),
+                      D2D1::Point2F(g->layout.previewEditDiv2X, divMidY + 9.0f), g->brush, 1.0f);
+    }
     if (g->layout.previewEditTolLabel.right > g->layout.previewEditTolLabel.left) {
-      const std::wstring lbl =
-          L"笔刷 " + std::to_wstring((int)std::lround(g->editBrushRadiusNorm * 1000.0f));
-      drawText(lbl, g->fmtCaption, g->layout.previewEditTolLabel, g->theme.textSecondary);
+      drawText(L"笔刷", g->fmtCaption, g->layout.previewEditTolLabel, g->theme.textSecondary);
     }
     // Continuous Fluent Slider for brush radius.
     if (g->layout.previewEditSlider.right > g->layout.previewEditSlider.left) {
@@ -6484,6 +6750,12 @@ void paintPreviewCard() {
           D2D1::Ellipse(D2D1::Point2F(thumbX, cy), g->editSliderDragging ? 3.2f : 2.6f,
                         g->editSliderDragging ? 3.2f : 2.6f),
           g->brush);
+    }
+    if (g->layout.previewEditBrushBadge.right > g->layout.previewEditBrushBadge.left) {
+      fillRound(g->layout.previewEditBrushBadge, 4.0f, g->theme.ctrlFill);
+      strokeRound(g->layout.previewEditBrushBadge, 4.0f, 1.0f, g->theme.cardStroke);
+      const std::wstring valStr = std::to_wstring((int)std::lround(g->editBrushRadiusNorm * 1000.0f));
+      drawText(valStr, g->fmtMicro, g->layout.previewEditBrushBadge, g->theme.textSecondary);
     }
     if (g->layout.previewEditHint.right > g->layout.previewEditHint.left) {
       std::wstring hint;
@@ -6564,8 +6836,15 @@ void paintPreviewCard() {
         g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy), 13.0f, 13.0f), g->brush);
         setBrush(rgba(255, 255, 255, 0.96f));
         g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy), 13.0f, 13.0f), g->brush, 1.6f);
-        drawText(L"◂▸", g->fmtMicro, D2D1::RectF(splitX - 11.0f, hy - 8.0f, splitX + 11.0f, hy + 8.0f),
-                 rgba(255, 255, 255, 1.0f));
+        // Crisp vector left/right chevrons inside handle (sharp at every DPI).
+        g->dc->DrawLine(D2D1::Point2F(splitX - 2.6f, hy - 3.6f),
+                        D2D1::Point2F(splitX - 6.2f, hy), g->brush, 1.6f, g->roundStroke);
+        g->dc->DrawLine(D2D1::Point2F(splitX - 6.2f, hy),
+                        D2D1::Point2F(splitX - 2.6f, hy + 3.6f), g->brush, 1.6f, g->roundStroke);
+        g->dc->DrawLine(D2D1::Point2F(splitX + 2.6f, hy - 3.6f),
+                        D2D1::Point2F(splitX + 6.2f, hy), g->brush, 1.6f, g->roundStroke);
+        g->dc->DrawLine(D2D1::Point2F(splitX + 6.2f, hy),
+                        D2D1::Point2F(splitX + 2.6f, hy + 3.6f), g->brush, 1.6f, g->roundStroke);
       }
       const float badgeY = visTop + 10.0f;
       if (splitX - visLeft >= 54.0f) {
@@ -6687,23 +6966,30 @@ void paintPreviewCard() {
     if (g->imageCleanup.isActive() && g->editTool != AppState::EditTool::Crop &&
         (canvas.right - canvas.left) >= 180.0f) {
       const std::wstring cmpLbl = g->compareSplitMode ? L"退出对比" : L"对比原图";
-      const float pw = textWidth(cmpLbl, g->fmtCaption) + 20.0f;
-      const float ph = 26.0f;
+      const float iconSz = 12.0f;
+      const float pw = textWidth(cmpLbl, g->fmtCaption) + iconSz + 26.0f;
+      const float ph = 28.0f;
       const D2D1_RECT_F cmpStage = previewStageRect(canvas);
       const float rightMargin = (dh > (cmpStage.bottom - cmpStage.top) + 4.0f) ? 20.0f : 10.0f;
-      g->layout.previewComparePill =
+      const D2D1_RECT_F pr =
           D2D1::RectF(canvas.right - pw - rightMargin, canvas.top + 10.0f, canvas.right - rightMargin,
                       canvas.top + 10.0f + ph);
+      g->layout.previewComparePill = pr;
       const bool active = g->compareSplitMode || g->editCompareHolding;
-      fillRound(g->layout.previewComparePill, ph * 0.5f,
+      fillRound(D2D1::RectF(pr.left - 1.0f, pr.top + 2.0f, pr.right + 1.0f, pr.bottom + 4.0f),
+                ph * 0.5f, rgba(0, 0, 0, g->dark ? 0.34f : 0.10f));
+      fillRound(pr, ph * 0.5f,
                 active ? g->theme.accent
                        : (g->comparePillHot
                               ? (g->dark ? rgba(48, 48, 54, 0.95f) : rgba(242, 245, 250, 0.96f))
-                              : (g->dark ? rgba(30, 30, 34, 0.88f) : rgba(255, 255, 255, 0.92f))));
-      strokeRound(g->layout.previewComparePill, ph * 0.5f, 1.0f,
-                  active ? g->theme.accent : g->theme.cardStroke);
-      drawText(cmpLbl, g->fmtCaptionWrapCenter, g->layout.previewComparePill,
-               active ? rgba(255, 255, 255, 1.0f) : g->theme.textPrimary);
+                              : (g->dark ? rgba(30, 30, 34, 0.90f) : rgba(255, 255, 255, 0.94f))));
+      strokeRound(pr, ph * 0.5f, 1.0f, active ? g->theme.accent : g->theme.cardStroke);
+      const D2D1_COLOR_F fg = active ? rgba(255, 255, 255, 1.0f) : g->theme.textPrimary;
+      const float pcy = (pr.top + pr.bottom) * 0.5f;
+      drawIcon(IconKind::Compare, pr.left + 14.0f, pcy, iconSz, fg);
+      drawText(cmpLbl, g->fmtCaption,
+               D2D1::RectF(pr.left + 14.0f + iconSz * 0.5f + 5.0f, pr.top, pr.right - 8.0f, pr.bottom),
+               fg);
     }
 
     // Floating contextual Smart Action Banner (e.g. "已消除局部红章  [应用到全图]  [×]")
@@ -6749,8 +7035,10 @@ void paintPreviewCard() {
         fillRound(g->layout.previewSmartCloseBtn, 11.0f,
                   g->dark ? rgba(255, 255, 255, 0.12f) : rgba(0, 0, 0, 0.08f));
       }
-      drawText(L"×", g->fmtCaptionWrapCenter, g->layout.previewSmartCloseBtn,
-               g->theme.textSecondary);
+      drawIcon(IconKind::Close,
+               (g->layout.previewSmartCloseBtn.left + g->layout.previewSmartCloseBtn.right) * 0.5f,
+               (g->layout.previewSmartCloseBtn.top + g->layout.previewSmartCloseBtn.bottom) * 0.5f,
+               9.5f, g->smartBannerCloseHot ? g->theme.textPrimary : g->theme.textSecondary);
     }
 
     if (g->editCompareHolding && g->imageCleanup.isActive()) {
@@ -7551,11 +7839,16 @@ void paintControls() {
     if (r.right <= r.left || r.bottom <= r.top) return;
 
     if (c.kind == CtrlKind::Chip) {
-      const float rad = 5.0f;
+      const bool isModeSeg = (c.id == kCtrlEditModeSmart || c.id == kCtrlEditModeErase ||
+                              c.id == kCtrlEditModeCrop);
+      const float rad = isModeSeg ? (kRadiusCtrl - 1.5f) : 5.0f;
+      D2D1_COLOR_F fg = g->theme.textSecondary;
       if (!c.enabled) {
-        fillRound(r, rad, g->theme.ctrlDisabled);
-        strokeRound(r, rad, 1.0f, g->theme.divider);
-        drawText(c.label, g->fmtCaptionWrapCenter, r, g->theme.textDisabled);
+        if (!isModeSeg) {
+          fillRound(r, rad, g->theme.ctrlDisabled);
+          strokeRound(r, rad, 1.0f, g->theme.divider);
+        }
+        fg = g->theme.textDisabled;
       } else if (c.checked) {
         D2D1_COLOR_F bg = c.down
                               ? g->theme.accentPressed
@@ -7563,14 +7856,35 @@ void paintControls() {
                                           c.hoverAnim * 0.35f);
         fillRound(r, rad, bg);
         strokeRound(r, rad, 1.0f, c.down ? g->theme.accentPressed : g->theme.accent);
-        D2D1_COLOR_F fg = c.down ? g->theme.textOnAccent : g->theme.accent;
-        drawText(c.label, g->fmtCaptionWrapCenter, r, fg);
+        fg = c.down ? g->theme.textOnAccent : g->theme.accent;
+      } else if (isModeSeg) {
+        if (c.hoverAnim > 0.005f || c.down) {
+          D2D1_COLOR_F bg =
+              c.down ? g->theme.subtlePressed
+                     : lerpColor(D2D1::ColorF(0, 0, 0, 0), g->theme.subtleHover, c.hoverAnim);
+          fillRound(r, rad, bg);
+        }
+        fg = c.hot ? g->theme.textPrimary : g->theme.textSecondary;
       } else {
         D2D1_COLOR_F bg = c.down ? g->theme.ctrlPressed
                                  : lerpColor(g->theme.ctrlFill, g->theme.ctrlHover, c.hoverAnim);
         fillRound(r, rad, bg);
         strokeRound(r, rad, 1.0f, g->theme.ctrlStroke);
-        D2D1_COLOR_F fg = c.hot ? g->theme.textPrimary : g->theme.textSecondary;
+        fg = c.hot ? g->theme.textPrimary : g->theme.textSecondary;
+      }
+      if (c.icon != IconKind::None && !c.label.empty()) {
+        const float iconSz = 11.5f;
+        const float iconGap = 4.5f;
+        const float padX = 6.0f;
+        const float tw = textWidth(c.label, g->fmtCaption);
+        const float maxGroupW = std::max(0.0f, (r.right - r.left) - 2.0f * padX);
+        const float groupW = std::min(maxGroupW, iconSz + iconGap + tw);
+        const float startX = (r.left + r.right) * 0.5f - groupW * 0.5f;
+        const float cyChip = (r.top + r.bottom) * 0.5f;
+        drawIcon(c.icon, startX + iconSz * 0.5f, cyChip, iconSz, fg);
+        drawText(c.label, g->fmtCaption,
+                 D2D1::RectF(startX + iconSz + iconGap, r.top, r.right - padX, r.bottom), fg);
+      } else {
         drawText(c.label, g->fmtCaptionWrapCenter, r, fg);
       }
       return;
@@ -7784,8 +8098,13 @@ void paintControls() {
       drawIcon(c.icon, startX + iconSz * 0.5f, cy, iconSz, fg);
       drawText(c.label, lblFmt,
                D2D1::RectF(startX + iconSz + gap, r.top, r.right - padX, r.bottom), fg);
+      if (c.id == kCtrlEditToggle && !g->editBarOpen && g->imageCleanup.isActive()) {
+        setBrush(g->theme.accent);
+        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 5.5f, r.top + 5.5f), 3.0f, 3.0f),
+                           g->brush);
+      }
     } else {
-      drawText(c.label, (r.bottom - r.top <= 22.0f) ? g->fmtCaptionWrapCenter : g->fmtBodyCenter, r,
+      drawText(c.label, (r.bottom - r.top <= 28.0f) ? g->fmtCaptionWrapCenter : g->fmtBodyCenter, r,
                fg);
     }
   };
