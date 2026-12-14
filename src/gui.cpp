@@ -191,6 +191,12 @@ constexpr int kSetHitAutoCopyTsv = 4;
 constexpr int kSetHitXlsxSmartTypes = 6;
 constexpr int kSetHitXlsxVisualStyle = 7;
 constexpr int kSetHitAutoCheckUpdate = 8;
+constexpr int kSetHitNotifyWhenBackground = 9;
+
+enum class BalloonClickAction {
+  ShowMain = 0,
+  OpenUpdate = 1,
+};
 
 enum class UpdateDialogPhase {
   Idle = 0,
@@ -1143,6 +1149,12 @@ struct AppState {
   // System tray, global hotkey, and the close-confirmation modal.
   NOTIFYICONDATAW trayIcon{};
   bool trayAdded = false;
+  BalloonClickAction lastBalloonAction = BalloonClickAction::ShowMain;
+  ITaskbarList3* taskbarList = nullptr;
+  UINT taskbarCreatedMsg = 0;
+  int lastTaskbarPct = -2;
+  ProgressPhase lastTaskbarPhase = ProgressPhase::None;
+  bool taskbarErrorState = false;
   bool hotkeyRegistered = false;
   ShortcutBinding shortcuts[kShortcutCount]{};  // configurable, persisted to settings.json
   bool autoCopyTsv = false;               // copy TSV after an in-window recognition
@@ -1160,6 +1172,7 @@ struct AppState {
   int themeMode = kThemeFollowSystem;     // 0=system, 1=light, 2=dark
   int modelCachePolicy = kModelCacheIdle5Min;  // 0=release immediately, 1=5 min, 2=resident
   bool autoCheckUpdate = true;            // check GitHub updates automatically on startup
+  bool notifyWhenBackground = true;       // system notifications when window is not in foreground
   bool showExportDialogAfterRun = false;  // hotkey flow: open export chooser modal on done
   bool hotkeyTriggeredFromTray = false;   // true if main window was hidden/minimized on hotkey
   bool firstTrayTipShown = false;
@@ -1262,6 +1275,7 @@ struct AppState {
   D2D1_RECT_F settingsCacheCardRect{};
   D2D1_RECT_F settingsCacheSegRects[3]{};
   D2D1_RECT_F settingsAutoUpdateRect{};
+  D2D1_RECT_F settingsNotifyBgRect{};
   // Shared footer/header buttons
   D2D1_RECT_F settingsResetBtn{};
   D2D1_RECT_F settingsDoneBtn{};
@@ -1469,7 +1483,12 @@ std::wstring formatVersionLabel(const std::wstring& ver) {
 void closeResultPopup();
 void openResultPopup(bool returnToTray);
 void executeExportDialogOption(int idx);
-void showTrayBalloon(const std::wstring& title, const std::wstring& msg);
+void showTrayBalloon(const std::wstring& title, const std::wstring& msg,
+                     DWORD infoFlags = NIIF_INFO,
+                     BalloonClickAction clickAction = BalloonClickAction::ShowMain);
+bool isAppInForeground();
+void updateTaskbarAndTitleProgress();
+void clearTaskbarErrorState();
 void applyPopupBackdrop();
 void createResultPopupWindow();
 void saveHotkeySettings();
@@ -3881,6 +3900,7 @@ void layoutModals() {
     layoutSegCard(g->settingsThemeCardRect, g->settingsThemeSegRects, T + 166.0f, 216.0f);
     layoutSegCard(g->settingsCacheCardRect, g->settingsCacheSegRects, T + 270.0f, 228.0f);
     g->settingsAutoUpdateRect = D2D1::RectF(contentL, T + 340.0f, contentR, T + 396.0f);
+    g->settingsNotifyBgRect = D2D1::RectF(contentL, T + 404.0f, contentR, T + 460.0f);
   }
 
   // Unified in-app Fluent input modal (PDF password / page jump).
@@ -5819,9 +5839,31 @@ void startRecognition() {
   layoutUI();
   ensureAnimTimer();
   InvalidateRect(g->hwnd, nullptr, FALSE);
-  // Remind the user immediately that recognition has started (also when the window is hidden
-  // in the tray, where the in-window progress indicator is invisible).
-  showTrayBalloon(L"开始识别", L"正在识别表格，完成后会弹出导出选项。");
+  // Remind the user immediately when the window is not in the foreground (hidden in tray,
+  // minimized, or behind another app).
+  g->taskbarErrorState = false;
+  updateTaskbarAndTitleProgress();
+  if (!isAppInForeground()) {
+    std::wstring startMsg;
+    if (g->showExportDialogAfterRun) {
+      startMsg = g->autoCopyTsvBackground
+                     ? L"正在识别剪贴板图片，完成后将自动复制到剪贴板。"
+                     : L"正在识别剪贴板图片，完成后会弹出导出选项。";
+    } else {
+      const size_t slash = g->imagePath.find_last_of(L"\\/");
+      const std::wstring fileName =
+          (slash == std::wstring::npos) ? g->imagePath : g->imagePath.substr(slash + 1);
+      if (!fileName.empty()) {
+        startMsg = expectDownload
+                       ? (L"正在准备模型并识别「" + fileName + L"」，完成后将通知您。")
+                       : (L"正在识别「" + fileName + L"」，完成后将通知您。");
+      } else {
+        startMsg = expectDownload ? L"正在准备模型并识别表格，完成后将通知您。"
+                                  : L"正在识别表格，完成后将通知您。";
+      }
+    }
+    showTrayBalloon(L"开始识别", startMsg);
+  }
 
   if (g->worker.joinable()) g->worker.join();
   const std::wstring modelsDir = g->modelsDir;
@@ -8923,6 +8965,9 @@ void paintSettings() {
                        cacheLabels, g->modelCachePolicy);
     paintToggleCard(g->settingsAutoUpdateRect, kSetHitAutoCheckUpdate, L"启动时自动检查更新",
                     L"启动后检查新版本并弹窗提醒（不自动下载安装包）", g->autoCheckUpdate);
+    paintToggleCard(g->settingsNotifyBgRect, kSetHitNotifyWhenBackground, L"后台任务系统通知",
+                    L"窗口未在前台显示时，任务开始、完成或失败均发送系统通知",
+                    g->notifyWhenBackground);
   }
 
   const wchar_t* resetLabel =
@@ -9243,6 +9288,7 @@ int hitSettingsElement(float x, float y) {
       if (ptInRect(g->settingsCacheSegRects[k], x, y)) return kSetHitCachePolicyBase + k;
     }
     if (ptInRect(g->settingsAutoUpdateRect, x, y)) return kSetHitAutoCheckUpdate;
+    if (ptInRect(g->settingsNotifyBgRect, x, y)) return kSetHitNotifyWhenBackground;
   }
   return kSetHitNone;
 }
@@ -9478,6 +9524,7 @@ void loadHotkeySettings() {
   g->themeMode = kThemeFollowSystem;
   g->modelCachePolicy = kModelCacheIdle5Min;
   g->autoCheckUpdate = true;
+  g->notifyWhenBackground = true;
   for (int i = 0; i < kShortcutCount; ++i) {
     g->shortcuts[i] = {kShortcutMeta[i].defaultMods, kShortcutMeta[i].defaultVk};
   }
@@ -9567,6 +9614,7 @@ void loadHotkeySettings() {
     g->modelCachePolicy = v;
   }
   readBool("autoCheckUpdate", g->autoCheckUpdate);
+  readBool("notifyWhenBackground", g->notifyWhenBackground);
   if (readInt("tableAlgorithm", v) && v >= 0 && v <= 3) {
     g->tableAlgorithm = static_cast<tr::TableAlgorithm>(v);
   }
@@ -9618,6 +9666,7 @@ void saveHotkeySettings() {
       {"themeMode", g->themeMode},
       {"modelCachePolicy", g->modelCachePolicy},
       {"autoCheckUpdate", g->autoCheckUpdate},
+      {"notifyWhenBackground", g->notifyWhenBackground},
       {"tableAlgorithm", static_cast<int>(g->tableAlgorithm)},
       {"vlmDevice", static_cast<int>(g->vlmDevice)},
       {"ocrDevice", static_cast<int>(g->ocrDevice)},
@@ -9816,6 +9865,7 @@ void resetCurrentSettingsTab() {
     g->closeAction = kCloseAsk;
     g->modelCachePolicy = kModelCacheIdle5Min;
     g->autoCheckUpdate = true;
+    g->notifyWhenBackground = true;
     applyThemeMode(kThemeFollowSystem, false);
     applyModelCachePolicyAfterRun();
     saveHotkeySettings();
@@ -9898,19 +9948,89 @@ void addTrayIcon() {
   g->trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
 }
 
+bool isAppInForeground() {
+  if (!g || !g->hwnd) return false;
+  HWND fg = GetForegroundWindow();
+  if (!fg) return false;
+  if (fg == g->hwnd && IsWindowVisible(g->hwnd) && !IsIconic(g->hwnd)) return true;
+  if (g->popupHwnd && fg == g->popupHwnd && IsWindowVisible(g->popupHwnd)) return true;
+  return false;
+}
+
 void updateTrayTooltip() {
   if (!g->trayAdded) return;
   NOTIFYICONDATAW& nid = g->trayIcon;
   nid.uFlags = NIF_TIP | NIF_SHOWTIP;
-  std::wstring tip =
-      isGlobalHotkeyActive()
-          ? (L"表格识别工具 — " +
-             hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
-                            g->shortcuts[kScGlobalClipboard].vk) +
-             L" 识别剪贴板图片")
-          : L"表格识别工具";
+  std::wstring tip;
+  if (g->busy) {
+    const wchar_t* verb =
+        (g->progressPhase == ProgressPhase::ModelDownload) ? L"正在准备模型" : L"正在识别";
+    if (!g->indeterminate && g->progressPct >= 0) {
+      tip = std::wstring(L"表格识别工具 — ") + verb + L" " + std::to_wstring(g->progressPct) + L"%";
+    } else if (!g->progressStage.empty()) {
+      tip = L"表格识别工具 — " + g->progressStage;
+    } else {
+      tip = std::wstring(L"表格识别工具 — ") + verb + L"…";
+    }
+  } else if (isGlobalHotkeyActive()) {
+    tip = L"表格识别工具 — " +
+          hotkeyToString(g->shortcuts[kScGlobalClipboard].mods,
+                         g->shortcuts[kScGlobalClipboard].vk) +
+          L" 识别剪贴板图片";
+  } else {
+    tip = L"表格识别工具";
+  }
   lstrcpynW(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip));
   Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void updateTaskbarAndTitleProgress() {
+  if (!g || !g->hwnd) return;
+  const int curPct = g->busy ? (g->indeterminate ? -1 : std::clamp(g->progressPct, 0, 100)) : -2;
+  const ProgressPhase curPhase = g->busy ? g->progressPhase : ProgressPhase::None;
+  if (curPct == g->lastTaskbarPct && curPhase == g->lastTaskbarPhase && !g->taskbarErrorState) {
+    return;
+  }
+  g->lastTaskbarPct = curPct;
+  g->lastTaskbarPhase = curPhase;
+
+  if (g->taskbarList) {
+    if (g->busy) {
+      if (g->indeterminate) {
+        g->taskbarList->SetProgressState(g->hwnd, TBPF_INDETERMINATE);
+      } else {
+        g->taskbarList->SetProgressState(g->hwnd, TBPF_NORMAL);
+        g->taskbarList->SetProgressValue(g->hwnd, (ULONGLONG)std::clamp(g->progressPct, 0, 100),
+                                         100);
+      }
+    } else if (g->taskbarErrorState) {
+      g->taskbarList->SetProgressState(g->hwnd, TBPF_ERROR);
+      g->taskbarList->SetProgressValue(g->hwnd, 100, 100);
+    } else {
+      g->taskbarList->SetProgressState(g->hwnd, TBPF_NOPROGRESS);
+    }
+  }
+
+  std::wstring title = L"表格识别工具 " APP_VERSION_W;
+  if (g->busy) {
+    if (!g->indeterminate && g->progressPct >= 0) {
+      title = L"[" + std::to_wstring(std::clamp(g->progressPct, 0, 100)) + L"%] " + title;
+    } else {
+      const wchar_t* tag =
+          (g->progressPhase == ProgressPhase::ModelDownload) ? L"[下载中] " : L"[识别中] ";
+      title = std::wstring(tag) + title;
+    }
+  }
+  SetWindowTextW(g->hwnd, title.c_str());
+  updateTrayTooltip();
+}
+
+void clearTaskbarErrorState() {
+  if (!g || !g->taskbarErrorState) return;
+  g->taskbarErrorState = false;
+  if (g->taskbarList && g->hwnd && !g->busy) {
+    g->taskbarList->SetProgressState(g->hwnd, TBPF_NOPROGRESS);
+  }
 }
 
 struct UpdateCheckOutcome {
@@ -10127,15 +10247,17 @@ void removeTrayIcon() {
   g->trayAdded = false;
 }
 
-void showTrayBalloon(const std::wstring& title, const std::wstring& msg) {
-  if (!g->trayAdded) return;
-  // Notify when the window is hidden in the tray or minimized to the taskbar: in both states
-  // the in-window progress/info bar is not visible. A normal on-screen window already shows
-  // it, so a balloon there would only duplicate the info bar.
-  if (g->hwnd && IsWindowVisible(g->hwnd) && !IsIconic(g->hwnd)) return;
+void showTrayBalloon(const std::wstring& title, const std::wstring& msg, DWORD infoFlags,
+                     BalloonClickAction clickAction) {
+  if (!g->trayAdded || !g->notifyWhenBackground) return;
+  // Notify whenever the window is not in the foreground (hidden in the tray, minimized to the
+  // taskbar, or covered behind another application). When the window or result popup is already
+  // active in the foreground, skip the balloon to avoid duplicating the in-window info bar.
+  if (isAppInForeground()) return;
+  g->lastBalloonAction = clickAction;
   NOTIFYICONDATAW& nid = g->trayIcon;
   nid.uFlags = NIF_INFO;
-  nid.dwInfoFlags = NIIF_INFO;
+  nid.dwInfoFlags = infoFlags | NIIF_RESPECT_QUIET_TIME;
   lstrcpynW(nid.szInfoTitle, title.c_str(), ARRAYSIZE(nid.szInfoTitle));
   lstrcpynW(nid.szInfo, msg.c_str(), ARRAYSIZE(nid.szInfo));
   Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -10187,7 +10309,8 @@ void minimizeToTray() {
   if (!g->stagedUpdateVersion.empty() && !g->stagedUpdateReminded) {
     g->stagedUpdateReminded = true;
     showTrayBalloon(L"新版本 " + formatVersionLabel(g->stagedUpdateVersion) + L" 已就绪",
-                    L"退出程序后会自动更新；也可在托盘右键菜单中查看。");
+                    L"退出程序后会自动更新；也可点击此通知或在托盘右键菜单中查看。",
+                    NIIF_INFO, BalloonClickAction::OpenUpdate);
     return;
   }
   if (!g->firstTrayTipShown) {
@@ -11419,6 +11542,12 @@ void onSelectComboItem(int comboIdx, int item) {
 // Window Procedure
 // ---------------------------------------------------------------------------
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  if (g && g->taskbarCreatedMsg != 0 && msg == g->taskbarCreatedMsg) {
+    g->lastTaskbarPct = -2;
+    g->lastTaskbarPhase = ProgressPhase::None;
+    updateTaskbarAndTitleProgress();
+    return 0;
+  }
   switch (msg) {
     case WM_CREATE: {
       g->hwnd = hwnd;
@@ -11449,6 +11578,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       // hidden in the tray; the hotkey converts the newest clipboard image to a table.
       applyGlobalHotkey();
       addTrayIcon();
+      g->taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarButtonCreated");
+      if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+                                     IID_PPV_ARGS(&g->taskbarList)))) {
+        g->taskbarList->HrInit();
+      }
       if (!g->shortcuts[kScGlobalClipboard].empty() && !g->hotkeyRegistered) {
         setInfoBar(InfoSeverity::Warning,
                    L"全局快捷键 " +
@@ -11497,6 +11631,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONUP:
         case WM_LBUTTONDBLCLK:
           showMainWindow();
+          break;
+        case NIN_BALLOONUSERCLICK:
+          showMainWindow();
+          if (g->lastBalloonAction == BalloonClickAction::OpenUpdate) {
+            if (g->updateDownloading) {
+              g->updatePhase = UpdateDialogPhase::Downloading;
+              openUpdateDialog(true);
+            } else if (!g->stagedUpdateVersion.empty()) {
+              g->updatePhase = UpdateDialogPhase::Ready;
+              openUpdateDialog(true);
+            } else if (!g->availableUpdate.version.empty()) {
+              g->updatePhase = UpdateDialogPhase::Available;
+              openUpdateDialog(true);
+            }
+          }
           break;
         case WM_RBUTTONUP:
         case WM_CONTEXTMENU:
@@ -11578,6 +11727,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_ACTIVATE:
       g->windowActive = (LOWORD(wParam) != WA_INACTIVE);
+      if (g->windowActive) clearTaskbarErrorState();
       if (!g->windowActive && g->openCombo >= 0) g->openCombo = -1;
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
@@ -12662,6 +12812,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           } else if (b == kSetHitAutoCheckUpdate) {
             g->autoCheckUpdate = !g->autoCheckUpdate;
             saveHotkeySettings();
+          } else if (b == kSetHitNotifyWhenBackground) {
+            g->notifyWhenBackground = !g->notifyWhenBackground;
+            saveHotkeySettings();
           } else if (b >= kSetHitCloseActionBase && b < kSetHitCloseActionBase + 3) {
             g->closeAction = b - kSetHitCloseActionBase;
             saveHotkeySettings();
@@ -13598,7 +13751,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
       } else {
         setInfoBar(InfoSeverity::Error, L"写入 WPS 失败：" + res->error);
-        if (returnToTray) showTrayBalloon(L"写入 WPS 失败", res->error);
+        if (returnToTray || !isAppInForeground()) {
+          showTrayBalloon(L"写入 WPS 失败", res->error, NIIF_ERROR);
+        }
       }
       InvalidateRect(g->hwnd, nullptr, FALSE);
       return 0;
@@ -13626,6 +13781,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         g->progressStage = std::move(upd->stage);
       }
+      updateTaskbarAndTitleProgress();
       ensureAnimTimer();
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
@@ -13652,6 +13808,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->progressStage = g->grid.empty() ? L"未识别出表格" : L"识别完成";
       if (g->worker.joinable()) g->worker.join();
       g->busy = false;
+      g->taskbarErrorState = false;
+      updateTaskbarAndTitleProgress();
       applyModelCachePolicyAfterRun();
       syncControlStates();
       layoutUI();
@@ -13702,7 +13860,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->showExportDialogAfterRun = false;
         g->hotkeyTriggeredFromTray = false;
         if (g->grid.empty()) {
-          showTrayBalloon(L"表格识别工具", L"未识别出有效表格内容。");
+          showTrayBalloon(L"未识别出表格", L"识别已完成，但未检测到有效表格内容。", NIIF_WARNING);
         } else if (autoCopyEnabled) {
           if (autoCopied) {
             showTrayBalloon(L"表格已自动复制",
@@ -13710,10 +13868,30 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 std::to_wstring(g->colWidths.size()) +
                                 L" 列），可直接 Ctrl+V 粘贴到 Excel / WPS。");
           } else {
-            showTrayBalloon(L"自动复制失败", L"识别完成，但无法访问剪贴板。");
+            showTrayBalloon(L"自动复制失败", L"识别完成，但无法访问剪贴板。", NIIF_ERROR);
           }
         } else {
           openResultPopup(fromTray);
+        }
+      } else if (g->autoExportPath.empty() && !isAppInForeground()) {
+        // Normal run finished while the window was hidden, minimized, or behind another app.
+        if (g->grid.empty()) {
+          showTrayBalloon(L"未识别出表格", L"识别已完成，但未检测到有效表格内容，点击查看详情。",
+                          NIIF_WARNING);
+        } else {
+          std::wstring summary = L"共 " + std::to_wstring(g->tables.size()) + L" 张表（" +
+                                 std::to_wstring(g->grid.size()) + L" 行 × " +
+                                 std::to_wstring(g->colWidths.size()) + L" 列）";
+          if (autoCopied) {
+            showTrayBalloon(L"识别完成并已复制",
+                            summary + L"，可直接 Ctrl+V 粘贴到 Excel / WPS。");
+          } else {
+            showTrayBalloon(L"识别完成", summary + L"，点击通知查看结果。");
+          }
+        }
+        if (IsWindowVisible(hwnd)) {
+          FLASHWINFO fwi{sizeof(fwi), hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+          FlashWindowEx(&fwi);
         }
       }
       return 0;
@@ -13724,12 +13902,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
+      g->taskbarErrorState = false;
       applyModelCachePolicyAfterRun();
       g->progressPhase = ProgressPhase::None;
       g->progressPct = 0;
       g->animProgressPct = 0.0f;
       g->indeterminate = false;
       g->progressStage = L"已取消";
+      updateTaskbarAndTitleProgress();
       syncControlStates();
       setInfoBar(InfoSeverity::Info, L"已取消本次识别任务。");
       return 0;
@@ -13752,7 +13932,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         setInfoBar(InfoSeverity::Info,
                    L"发现新版本 " + verLabel + L"，点击标题栏更新图标可查看并下载。");
         showTrayBalloon(L"发现新版本 " + verLabel,
-                        L"点击程序标题栏更新按钮或托盘菜单可下载并更新。");
+                        L"点击此通知、标题栏更新按钮或托盘菜单可下载并更新。",
+                        NIIF_INFO, BalloonClickAction::OpenUpdate);
         // Show the update dialog immediately on manual check, or on startup check when the
         // main window is visible and the user is not in another modal or active recognition.
         const bool canAutoPrompt = IsWindowVisible(hwnd) && !IsIconic(hwnd) && !g->settingsOpen &&
@@ -13817,7 +13998,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         setInfoBar(InfoSeverity::Success,
                    L"新版本 " + stagedLabel + L" 已下载并校验，可立即重启更新或退出时自动更新。");
         showTrayBalloon(L"新版本 " + stagedLabel + L" 已准备就绪",
-                        L"点击标题栏更新按钮或托盘菜单可立即重启并更新。");
+                        L"点击此通知、标题栏更新按钮或托盘菜单可立即重启并更新。",
+                        NIIF_INFO, BalloonClickAction::OpenUpdate);
         if (g->updateDialogOpen) {
           layoutModals();
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -13853,7 +14035,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       std::wstring w = msgText ? utf8ToWide(*msgText) : L"未知错误";
       delete msgText;
       if (g->worker.joinable()) g->worker.join();
-      const bool wasHotkey = g->showExportDialogAfterRun;
       g->showExportDialogAfterRun = false;
       g->hotkeyTriggeredFromTray = false;
       g->busy = false;
@@ -13863,13 +14044,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->animProgressPct = 0.0f;
       g->indeterminate = false;
       g->progressStage = L"识别失败";
+      const bool inBg = !isAppInForeground();
+      g->taskbarErrorState = inBg;
+      updateTaskbarAndTitleProgress();
       syncControlStates();
       setInfoBar(InfoSeverity::Error, L"识别失败：" + w);
-      if (wasHotkey) showTrayBalloon(L"识别失败", w);
+      if (inBg) {
+        showTrayBalloon(L"识别失败", w, NIIF_ERROR);
+        if (IsWindowVisible(hwnd)) {
+          FLASHWINFO fwi{sizeof(fwi), hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+          FlashWindowEx(&fwi);
+        }
+      }
       return 0;
     }
 
     case WM_DESTROY:
+      if (g->taskbarList) {
+        g->taskbarList->Release();
+        g->taskbarList = nullptr;
+      }
       removeTrayIcon();
       if (g->hotkeyRegistered) {
         UnregisterHotKey(hwnd, kHotkeyId);
