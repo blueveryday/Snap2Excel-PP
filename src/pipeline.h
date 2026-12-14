@@ -873,26 +873,26 @@ class OcrPipeline {
         maxY = std::max(maxY, r.y + r.height);
       }
       // Pull adjacent fragmented horizontal or merged-square boxes in the same narrow cell
-      // into the repair ROI so innerRect spans the full cell width.
+      // into the repair ROI so innerRect spans the full cell width. Compare against the
+      // original component bounds so adjacent pulls cannot chain-react into neighboring cells.
+      const int origMinX = minX, origMinY = minY, origMaxX = maxX, origMaxY = maxY;
       const int nearPadX = std::max(24, (int)std::lround(medH * 2.0));
       const int nearPadY = std::max(12, (int)std::lround(medH * 1.0));
-      bool hasAdjHoriz = false;
       for (int i = 0; i < n; ++i) {
         const cv::Rect& r = bbs[(size_t)i];
         if (r.width <= 0 || r.height <= 0) continue;
         if (r.width > std::max(140, (int)std::lround(medH * 12.0))) continue;
         if (r.height > std::max(120, (int)std::lround(medH * 6.0))) continue;
-        const int dx = std::max({0, r.x - maxX, minX - (r.x + r.width)});
-        const int dy = std::max({0, r.y - maxY, minY - (r.y + r.height)});
+        const int dx = std::max({0, r.x - origMaxX, origMinX - (r.x + r.width)});
+        const int dy = std::max({0, r.y - origMaxY, origMinY - (r.y + r.height)});
         if (dx <= nearPadX && dy <= nearPadY) {
-          hasAdjHoriz = true;
           minX = std::min(minX, r.x);
           minY = std::min(minY, r.y);
           maxX = std::max(maxX, r.x + r.width);
           maxY = std::max(maxY, r.y + r.height);
         }
       }
-      if (comp.size() < 2 && !hasAdjHoriz && (double)(maxY - minY) < medH * 2.2) continue;
+      if (comp.size() < 2 && (double)(origMaxY - origMinY) < medH * 3.0) continue;
 
       const int innerPad = std::max(4, (int)std::lround(medH * 0.4));
       const int ix0 = std::max(0, minX - innerPad);
@@ -939,14 +939,14 @@ class OcrPipeline {
       bool packed = false;
       for (auto& st : strips) {
         const cv::Rect u = st.span | ir;
-        if (u.width + 2 * cropPadX <= 1040 && u.height + 2 * cropPadY <= 380) {
+        if (u.width + 2 * cropPadX <= 1040 && u.height + 2 * cropPadY <= 400) {
           st.span = u;
           st.cids.push_back(cid);
           packed = true;
           break;
         }
       }
-      if (!packed && strips.size() < 12) {
+      if (!packed && strips.size() < 24) {
         strips.push_back({ir, {cid}});
       }
     }
@@ -972,9 +972,11 @@ class OcrPipeline {
       const cv::Rect cropRect(cropX0, cropY0, cropX1 - cropX0, cropY1 - cropY0);
       if (cropRect.width < 16 || cropRect.height < 16) continue;
 
-      const int maxSide = std::max(cropRect.width, cropRect.height);
-      const double maxNoDownscale = (double)std::max(960, highResDetLimit_ - 32) / (double)maxSide;
-      const double scale = std::min(1.35, std::max(1.25, maxNoDownscale));
+      // Isotropic upscaling (up to 2.0x) on wide landscape strips gives DBNet crisp
+      // inter-line separation without distorting CJK glyph aspect ratios into vertical bars.
+      const double detCap = (double)std::max(960, highResDetLimit_ - 32);
+      const double scale =
+          std::clamp(detCap / (double)std::max(cropRect.width, cropRect.height), 1.0, 2.0);
       cv::Mat upscaled;
       cv::resize(img(cropRect), upscaled,
                  cv::Size(std::max(1, (int)std::lround(cropRect.width * scale)),
@@ -1004,6 +1006,8 @@ class OcrPipeline {
         const cv::Rect& ir = clusters[cid].innerRect;
         std::vector<size_t> keptIdx;
         int newVerts = 0, newHoriz = 0;
+        double newArea = 0.0;
+        int newMinY = img.rows, newMaxY = 0;
         for (size_t k = 0; k < roiPolys.size(); ++k) {
           const cv::Rect& r = roiBbs[k];
           if (r.width <= 0 || r.height <= 0) continue;
@@ -1012,14 +1016,52 @@ class OcrPipeline {
             ++newVerts;
           else if (r.width >= r.height)
             ++newHoriz;
+          newArea += (double)r.area();
+          newMinY = std::min(newMinY, r.y);
+          newMaxY = std::max(newMaxY, r.y + r.height);
           keptIdx.push_back(k);
         }
-        if (newHoriz > 0 && newVerts < clusters[cid].vertCount) {
+        double origArea = 0.0;
+        int origSpanMinY = img.rows, origSpanMaxY = 0;
+        for (int i = 0; i < n; ++i) {
+          if (drop[(size_t)i]) continue;
+          const cv::Rect& r = bbs[(size_t)i];
+          if (r.width <= 0 || r.height <= 0) continue;
+          if (!ir.contains(cv::Point(r.x + r.width / 2, r.y + r.height / 2))) continue;
+          origArea += (double)r.area();
+          origSpanMinY = std::min(origSpanMinY, r.y);
+          origSpanMaxY = std::max(origSpanMaxY, r.y + r.height);
+        }
+        const int origSpanY = std::max(0, origSpanMaxY - origSpanMinY);
+        const int newSpanY = std::max(0, newMaxY - newMinY);
+        const bool preservesCoverage =
+            (origArea <= 0.0 || newArea >= origArea * 0.55) &&
+            (origSpanY <= 0 || newSpanY >= (int)std::lround(origSpanY * 0.65));
+        if (newHoriz > 0 && newVerts < clusters[cid].vertCount && preservesCoverage) {
           for (int i = 0; i < n; ++i) {
             if (drop[(size_t)i]) continue;
             const cv::Rect& r = bbs[(size_t)i];
-            if (ir.contains(cv::Point(r.x + r.width / 2, r.y + r.height / 2)))
+            if (ir.contains(cv::Point(r.x + r.width / 2, r.y + r.height / 2))) {
               drop[(size_t)i] = true;
+              continue;
+            }
+            // Also drop any original box whose span significantly overlaps a newly accepted
+            // replacement line so wide repaired lines can never duplicate adjacent text.
+            const double rArea = (double)r.area();
+            if (rArea <= 0.0) continue;
+            for (size_t k : keptIdx) {
+              const cv::Rect& nr = roiBbs[k];
+              const cv::Rect inter = r & nr;
+              if (inter.area() <= 0) continue;
+              const double minArea = std::min(rArea, (double)nr.area());
+              const int minH = std::min(r.height, nr.height);
+              if (minArea > 0.0 && minH > 0 &&
+                  (double)inter.area() >= minArea * 0.45 &&
+                  (double)inter.height >= (double)minH * 0.50) {
+                drop[(size_t)i] = true;
+                break;
+              }
+            }
           }
           for (size_t k : keptIdx) {
             addedPolys.push_back(std::move(roiPolys[k]));
@@ -1048,6 +1090,156 @@ class OcrPipeline {
     if (scores) *scores = std::move(mergedScores);
   }
 
+  // Splits 2-4 line horizontal text blocks that DBNet occasionally merges vertically into a
+  // single tall polygon (common in narrow multi-line table cells and dense paragraphs).
+  // Uses horizontal ink projection with strict body-height and clean-valley guards so large
+  // single-line titles/headers are never split.
+  static void splitMergedMultilinePolys(const cv::Mat& img,
+                                        std::vector<std::vector<cv::Point>>& polys,
+                                        std::vector<double>* scores) {
+    const int n = (int)polys.size();
+    if (n < 8 || img.empty()) return;
+
+    std::vector<cv::Rect> bbs((size_t)n);
+    std::vector<int> horizHeights;
+    horizHeights.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+      if (polys[(size_t)i].empty()) continue;
+      bbs[(size_t)i] = cv::boundingRect(polys[(size_t)i]) & cv::Rect(0, 0, img.cols, img.rows);
+      if (bbs[(size_t)i].width >= bbs[(size_t)i].height && bbs[(size_t)i].height >= 6) {
+        horizHeights.push_back(bbs[(size_t)i].height);
+      }
+    }
+    if (horizHeights.size() < 8) return;
+    std::nth_element(horizHeights.begin(),
+                     horizHeights.begin() + (std::ptrdiff_t)(horizHeights.size() / 2),
+                     horizHeights.end());
+    const double medH = (double)horizHeights[horizHeights.size() / 2];
+    if (medH < 8.0 || medH > 40.0) return;
+
+    cv::Mat gray;
+    cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+
+    std::vector<std::vector<cv::Point>> outPolys;
+    std::vector<double> outScores;
+    outPolys.reserve((size_t)n + 16);
+    if (scores) outScores.reserve((size_t)n + 16);
+
+    for (int i = 0; i < n; ++i) {
+      const cv::Rect& bb = bbs[(size_t)i];
+      const double sc = (scores && (size_t)i < scores->size()) ? (*scores)[(size_t)i] : 1.0;
+      const bool candidate = bb.width >= 16 &&
+                             (double)bb.height >= medH * 1.65 &&
+                             (double)bb.height <= medH * 5.5 &&
+                             (double)bb.width >= (double)bb.height * 0.70;
+      if (!candidate) {
+        outPolys.push_back(std::move(polys[(size_t)i]));
+        if (scores) outScores.push_back(sc);
+        continue;
+      }
+
+      const cv::Mat patch = gray(bb);
+      double minV = 0.0, maxV = 0.0;
+      cv::minMaxLoc(patch, &minV, &maxV);
+      if (maxV - minV < 45.0) {
+        outPolys.push_back(std::move(polys[(size_t)i]));
+        if (scores) outScores.push_back(sc);
+        continue;
+      }
+
+      // Support both dark ink on light/shaded fill and light ink on dark header fills.
+      const double meanV = cv::mean(patch)[0];
+      const double midV = (minV + maxV) * 0.5;
+      const bool darkInk = meanV >= midV;
+      const int inkThresh = darkInk ? (int)std::lround(midV + (maxV - midV) * 0.25)
+                                    : (int)std::lround(midV - (midV - minV) * 0.25);
+
+      std::vector<int> rowInk((size_t)bb.height, 0);
+      std::vector<int> rowMinX((size_t)bb.height, bb.width);
+      std::vector<int> rowMaxX((size_t)bb.height, -1);
+      for (int y = 0; y < bb.height; ++y) {
+        const uchar* p = patch.ptr<uchar>(y);
+        int cnt = 0, xLo = bb.width, xHi = -1;
+        for (int x = 0; x < bb.width; ++x) {
+          const bool isInk = darkInk ? ((int)p[x] < inkThresh) : ((int)p[x] > inkThresh);
+          if (isInk) {
+            ++cnt;
+            if (x < xLo) xLo = x;
+            if (x > xHi) xHi = x;
+          }
+        }
+        rowInk[(size_t)y] = cnt;
+        rowMinX[(size_t)y] = xLo;
+        rowMaxX[(size_t)y] = xHi;
+      }
+
+      // Extract contiguous ink bands separated by clean valleys (<= 1 ink px).
+      struct Band { int y0, y1, x0, x1, peak; };
+      std::vector<Band> bands;
+      int y = 0;
+      while (y < bb.height) {
+        while (y < bb.height && rowInk[(size_t)y] <= 1) ++y;
+        if (y >= bb.height) break;
+        const int y0 = y;
+        int peak = 0, x0 = bb.width, x1 = -1;
+        while (y < bb.height && rowInk[(size_t)y] > 1) {
+          peak = std::max(peak, rowInk[(size_t)y]);
+          x0 = std::min(x0, rowMinX[(size_t)y]);
+          x1 = std::max(x1, rowMaxX[(size_t)y]);
+          ++y;
+        }
+        const int y1 = y - 1;
+        if (y1 - y0 + 1 >= 5 && peak >= 3 && x1 >= x0) {
+          bands.push_back({y0, y1, x0, x1, peak});
+        }
+      }
+
+      // Require >= 2 bands separated by >= 2-row valleys, each consistent with body text height.
+      bool validSplit = bands.size() >= 2;
+      if (validSplit) {
+        for (size_t k = 0; k < bands.size(); ++k) {
+          const int bh = bands[k].y1 - bands[k].y0 + 1;
+          if ((double)bh > medH * 1.35 || bands[k].x1 - bands[k].x0 + 1 < 5) {
+            validSplit = false;
+            break;
+          }
+          if (k > 0) {
+            const int gap = bands[k].y0 - bands[k - 1].y1 - 1;
+            if (gap < 2 || (double)gap > medH * 0.85) {
+              validSplit = false;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!validSplit) {
+        outPolys.push_back(std::move(polys[(size_t)i]));
+        if (scores) outScores.push_back(sc);
+        continue;
+      }
+
+      const int padX = std::clamp((int)std::lround(medH * 0.25), 3, 6);
+      for (size_t k = 0; k < bands.size(); ++k) {
+        const int prevBot = k > 0 ? bands[k - 1].y1 : -100;
+        const int nextTop = (k + 1 < bands.size()) ? bands[k + 1].y0 : bb.height + 100;
+        const int padTop = std::min(3, std::max(1, (bands[k].y0 - prevBot) / 2));
+        const int padBot = std::min(3, std::max(1, (nextTop - bands[k].y1) / 2));
+        const int sx0 = std::max(0, bb.x + bands[k].x0 - padX);
+        const int sx1 = std::min(img.cols - 1, bb.x + bands[k].x1 + padX);
+        const int sy0 = std::max(0, bb.y + bands[k].y0 - padTop);
+        const int sy1 = std::min(img.rows - 1, bb.y + bands[k].y1 + padBot);
+        if (sx1 <= sx0 || sy1 <= sy0) continue;
+        outPolys.push_back(
+            {cv::Point(sx0, sy0), cv::Point(sx1, sy0), cv::Point(sx1, sy1), cv::Point(sx0, sy1)});
+        if (scores) outScores.push_back(sc);
+      }
+    }
+
+    polys = std::move(outPolys);
+    if (scores) *scores = std::move(outScores);
+  }
+
   // Returns DB polygons in full-image coordinates. `refinePolys` runs on the image the
   // polygons were detected on, before the band offset is added.
   std::vector<std::vector<cv::Point>> detectTextPolys(
@@ -1066,17 +1258,68 @@ class OcrPipeline {
     // splitPolygonsAtGridRules returns early when the image's long side is <= 1600, so
     // narrow tall images keep the old whole-image refine to preserve behavior.
     const bool refinePerBand = bgr.cols > 1600;
+    // Upscale narrow/medium-width tall scrolling screenshots by 1.5x per tiled band so
+    // tiny (~12-14px) CJK lines reach DBNet's native ~20px sweet spot without merging or
+    // fragmenting into vertical columns.
+    const bool upscaleBands = bgr.cols <= 1800;
+    const double bandScale = upscaleBands ? 1.5 : 1.0;
+    const int coreStep = upscaleBands ? 768 : kDetTileCoreHeight;
+    const int padStep = upscaleBands ? 192 : kDetTilePad;
+    const int savedBandLimit = det_->config().limitSideLen;
+    const int tileLimit = std::max(savedBandLimit, upscaleBands ? 2560 : 1664);
+    det_->config().limitSideLen = tileLimit;
     std::vector<std::vector<cv::Point>> out;
-    for (int coreTop = 0; coreTop < H; coreTop += kDetTileCoreHeight) {
-      if (cancel && cancel->load()) return {};
-      const int coreBot = std::min(H, coreTop + kDetTileCoreHeight);
-      const int bandTop = std::max(0, coreTop - kDetTilePad);
-      const int bandBot = std::min(H, coreBot + kDetTilePad);
+    std::vector<cv::Rect> outBbs;
+    for (int coreTop = 0; coreTop < H; coreTop += coreStep) {
+      if (cancel && cancel->load()) {
+        det_->config().limitSideLen = savedBandLimit;
+        return {};
+      }
+      const int coreBot = std::min(H, coreTop + coreStep);
+      const int bandTop = std::max(0, coreTop - padStep);
+      const int bandBot = std::min(H, coreBot + padStep);
       const cv::Mat band = bgr.rowRange(bandTop, bandBot);
       std::vector<double> bandScores;
-      std::vector<std::vector<cv::Point>> bp = det_->run(band, &bandScores);
+      std::vector<std::vector<cv::Point>> bp;
+      if (upscaleBands) {
+        cv::Mat bandUp;
+        cv::resize(band, bandUp,
+                   cv::Size(std::max(1, (int)std::lround(band.cols * bandScale)),
+                            std::max(1, (int)std::lround(band.rows * bandScale))),
+                   0, 0, cv::INTER_CUBIC);
+        bp = det_->run(bandUp, &bandScores);
+        cv::Mat bandGray;
+        cv::cvtColor(band, bandGray, cv::COLOR_BGR2GRAY);
+        std::vector<std::vector<cv::Point>> filtered;
+        std::vector<double> filteredScores;
+        filtered.reserve(bp.size());
+        filteredScores.reserve(bp.size());
+        for (size_t k = 0; k < bp.size(); ++k) {
+          auto& poly = bp[k];
+          if (poly.empty()) continue;
+          for (auto& p : poly) {
+            p.x = std::clamp((int)std::lround((double)p.x / bandScale), 0, band.cols - 1);
+            p.y = std::clamp((int)std::lround((double)p.y / bandScale), 0, band.rows - 1);
+          }
+          const cv::Rect bb = cv::boundingRect(poly) & cv::Rect(0, 0, band.cols, band.rows);
+          if (bb.width < 6 || bb.height < 8) continue;
+          double minV = 0.0, maxV = 0.0;
+          cv::minMaxLoc(bandGray(bb), &minV, &maxV);
+          if (maxV - minV < 28.0) continue;
+          filtered.push_back(std::move(poly));
+          filteredScores.push_back(k < bandScores.size() ? bandScores[k] : 1.0);
+        }
+        bp = std::move(filtered);
+        bandScores = std::move(filteredScores);
+      } else {
+        bp = det_->run(band, &bandScores);
+      }
       repairVerticalClusterPolys(band, bp, &bandScores, cancel);
-      if (cancel && cancel->load()) return {};
+      if (cancel && cancel->load()) {
+        det_->config().limitSideLen = savedBandLimit;
+        return {};
+      }
+      splitMergedMultilinePolys(band, bp, &bandScores);
       if (refinePerBand && refinePolys) bp = refinePolys(band, bp);
       for (auto& poly : bp) {
         if (poly.empty()) continue;
@@ -1090,9 +1333,32 @@ class OcrPipeline {
         const double cy = (double)bandTop + (yMin + yMax) * 0.5;
         if (cy < (double)coreTop || cy >= (double)coreBot) continue;
         for (auto& p : poly) p.y += bandTop;
+        const cv::Rect fullBb = cv::boundingRect(poly);
+        // Guard against 1-px vertical jitter right on a coreTop seam causing the same line
+        // to fall into both band k-1 and band k.
+        bool dup = false;
+        if (coreTop > 0 && cy - (double)coreTop <= 36.0 && fullBb.area() > 0) {
+          for (size_t oi = outBbs.size(); oi > 0; --oi) {
+            const cv::Rect& prev = outBbs[oi - 1];
+            if (prev.y + prev.height < coreTop - 36) continue;
+            const cv::Rect inter = fullBb & prev;
+            if (inter.area() <= 0) continue;
+            const double minArea = (double)std::min(fullBb.area(), prev.area());
+            const int minH = std::min(fullBb.height, prev.height);
+            if (minArea > 0.0 && minH > 0 &&
+                (double)inter.area() >= minArea * 0.50 &&
+                (double)inter.height >= (double)minH * 0.55) {
+              dup = true;
+              break;
+            }
+          }
+        }
+        if (dup) continue;
+        outBbs.push_back(fullBb);
         out.push_back(std::move(poly));
       }
     }
+    det_->config().limitSideLen = savedBandLimit;
     if (!refinePerBand && refinePolys) out = refinePolys(bgr, out);
     return out;
   }
@@ -1615,6 +1881,43 @@ inline std::vector<std::map<int, std::vector<int>>> matchTableAndOcr(
     if (bestCellK >= 0 && bestCellI >= 0) {
       allMatched[(size_t)bestCellK][bestCellI].push_back(j);
       claimed[(size_t)j] = 1;
+    }
+  }
+  // Order multi-box cells locally into visual lines (top-to-bottom, left-to-right) so
+  // global multi-column sortQuadBoxes order never scrambles fragmented fragments on one line.
+  for (auto& cellMap : allMatched) {
+    for (auto& kv : cellMap) {
+      auto& idxs = kv.second;
+      if (idxs.size() <= 1) continue;
+      std::vector<double> hs;
+      hs.reserve(idxs.size());
+      for (int id : idxs) hs.push_back(ocrBoxes[(size_t)id].y2 - ocrBoxes[(size_t)id].y1);
+      std::sort(hs.begin(), hs.end());
+      const double lineTol = std::max(3.0, hs[hs.size() / 2] * 0.55);
+      std::stable_sort(idxs.begin(), idxs.end(), [&](int a, int b) {
+        const double cya = (ocrBoxes[(size_t)a].y1 + ocrBoxes[(size_t)a].y2) * 0.5;
+        const double cyb = (ocrBoxes[(size_t)b].y1 + ocrBoxes[(size_t)b].y2) * 0.5;
+        if (cya != cyb) return cya < cyb;
+        return ocrBoxes[(size_t)a].x1 < ocrBoxes[(size_t)b].x1;
+      });
+      for (size_t ls = 0; ls < idxs.size();) {
+        const double anchorCy =
+            (ocrBoxes[(size_t)idxs[ls]].y1 + ocrBoxes[(size_t)idxs[ls]].y2) * 0.5;
+        size_t le = ls + 1;
+        while (le < idxs.size()) {
+          const double candCy =
+              (ocrBoxes[(size_t)idxs[le]].y1 + ocrBoxes[(size_t)idxs[le]].y2) * 0.5;
+          if (candCy - anchorCy > lineTol) break;
+          ++le;
+        }
+        if (le - ls > 1) {
+          std::stable_sort(idxs.begin() + (std::ptrdiff_t)ls, idxs.begin() + (std::ptrdiff_t)le,
+                           [&](int a, int b) {
+                             return ocrBoxes[(size_t)a].x1 < ocrBoxes[(size_t)b].x1;
+                           });
+        }
+        ls = le;
+      }
     }
   }
   return allMatched;

@@ -999,7 +999,10 @@ inline cv::Mat maybeRemoveDiagonalWatermark(const cv::Mat& bgr, PreprocessInfo* 
   const cv::Mat k15 = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
   cv::Mat gray, localBgGray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-  cv::morphologyEx(gray, localBgGray, cv::MORPH_CLOSE, k15);
+  // Use local median rather than MORPH_CLOSE for background estimation so a brighter
+  // watermark (e.g. white 255) on a shaded cell (e.g. gray 237) cannot inflate localBgGray
+  // and turn the shaded background around the watermark into bright halo artifacts.
+  cv::medianBlur(gray, localBgGray, 15);
 
   cv::Mat darkMask = cv::Mat::zeros(h, w, CV_8U);
   cv::Mat wmCore = cv::Mat::zeros(h, w, CV_8U);

@@ -1059,16 +1059,38 @@ inline void populateAndBuildHtml(
       continue;
     }
     std::vector<double> heights;
+    heights.reserve(members[i].size());
     for (int b : members[i]) heights.push_back(ocrBoxes[(size_t)b].rect.y2 - ocrBoxes[(size_t)b].rect.y1);
-    const double lineTol = std::max(2.0, medianOr(heights, 8.0) * 0.5);
+    const double lineTol = std::max(3.0, medianOr(heights, 8.0) * 0.55);
+    // Group boxes into visual lines by vertical center proximity rather than fixed
+    // floor(y1 / lineTol) buckets, so two fragments 1 px apart never straddle a bucket
+    // boundary and scramble left-to-right reading order.
     std::stable_sort(members[i].begin(), members[i].end(), [&](int a, int b) {
-      const long long ba =
-          (long long)std::floor(ocrBoxes[(size_t)a].rect.y1 / lineTol);
-      const long long bb =
-          (long long)std::floor(ocrBoxes[(size_t)b].rect.y1 / lineTol);
-      if (ba != bb) return ba < bb;
+      const double cya = (ocrBoxes[(size_t)a].rect.y1 + ocrBoxes[(size_t)a].rect.y2) * 0.5;
+      const double cyb = (ocrBoxes[(size_t)b].rect.y1 + ocrBoxes[(size_t)b].rect.y2) * 0.5;
+      if (cya != cyb) return cya < cyb;
       return ocrBoxes[(size_t)a].rect.x1 < ocrBoxes[(size_t)b].rect.x1;
     });
+    for (size_t lineStart = 0; lineStart < members[i].size();) {
+      const int anchor = members[i][lineStart];
+      const double anchorCy =
+          (ocrBoxes[(size_t)anchor].rect.y1 + ocrBoxes[(size_t)anchor].rect.y2) * 0.5;
+      size_t lineEnd = lineStart + 1;
+      while (lineEnd < members[i].size()) {
+        const int cand = members[i][lineEnd];
+        const double candCy =
+            (ocrBoxes[(size_t)cand].rect.y1 + ocrBoxes[(size_t)cand].rect.y2) * 0.5;
+        if (candCy - anchorCy > lineTol) break;
+        ++lineEnd;
+      }
+      if (lineEnd - lineStart > 1) {
+        std::stable_sort(members[i].begin() + (std::ptrdiff_t)lineStart,
+                         members[i].begin() + (std::ptrdiff_t)lineEnd, [&](int a, int b) {
+                           return ocrBoxes[(size_t)a].rect.x1 < ocrBoxes[(size_t)b].rect.x1;
+                         });
+      }
+      lineStart = lineEnd;
+    }
     std::string text;
     for (int b : members[i]) {
       const std::string& piece = ocrBoxes[(size_t)b].text;
