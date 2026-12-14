@@ -572,6 +572,10 @@ void Recognizer::setPdfOptions(const PdfOptions& pdf) {
   impl_->dirs.pdf = pdf;
 }
 
+void Recognizer::setImageCleanup(const ImageCleanupConfig& cleanup) {
+  impl_->dirs.cleanup = cleanup;
+}
+
 void Recognizer::setTableAlgorithm(TableAlgorithm algorithm) {
   impl_->dirs.tableAlgorithm = algorithm;
 }
@@ -1406,6 +1410,7 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     // PDFs through PDFium rasterization + their respective MinerU backends.
     const bool allowPdfTextLayer =
         impl_->dirs.pdf.textLayer &&
+        !impl_->dirs.cleanup.isActive() &&
         impl_->dirs.tableAlgorithm != TableAlgorithm::MinerU &&
         impl_->dirs.tableAlgorithm != TableAlgorithm::MinerUAdvanced;
     if (allowPdfTextLayer) {
@@ -1491,6 +1496,12 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
       if (isAborted()) {
         pp.cancelled = true;
         return pp;
+      }
+      if (impl_->dirs.cleanup.isActive() &&
+          (impl_->dirs.cleanup.applyToAllPdfPages || impl_->dirs.cleanup.targetPdfPage < 0 ||
+           impl_->dirs.cleanup.targetPdfPage == pageIdx)) {
+        StageTimer ct("cleanup_pdf_page");
+        raw = applyImageCleanup(raw, impl_->dirs.cleanup, /*applyCrop=*/true);
       }
       {
         StageTimer pt("preprocess_pdf_page");
@@ -1637,6 +1648,12 @@ std::vector<TableResult> Recognizer::run(const std::string& imagePath,
     throw std::runtime_error("无法读取图片：" + narrowUtf8(why.empty() ? L"未知原因" : why));
   }
   TR_LOG_DEBUG("recognizer", "decoded image %dx%d", bgr.cols, bgr.rows);
+  if (impl_->dirs.cleanup.isActive()) {
+    report(3, L"正在应用图像清理…");
+    StageTimer ct("interactive_cleanup");
+    bgr = applyImageCleanup(bgr, impl_->dirs.cleanup, /*applyCrop=*/true);
+    TR_LOG_INFO("recognizer", "applied interactive image cleanup -> %dx%d", bgr.cols, bgr.rows);
+  }
   checkCancel(cancel);
   return impl_->runImage(bgr, progress, cancel);
 }

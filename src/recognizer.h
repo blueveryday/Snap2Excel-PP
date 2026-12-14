@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "image_editor.h"
 #include "xlsx.h"
 
 namespace tr {
@@ -396,6 +397,10 @@ struct ModelDirs {
   // MinerU2.5-Pro VLM inference options (used by MinerUStandard and MinerUAdvanced).
   VlmOptions vlm;
 
+  // Optional user-configured interactive image cleanup (eyedropper watermark/seal removal,
+  // brush erase, scope mask, ROI crop, quarter rotation). Empty by default.
+  ImageCleanupConfig cleanup;
+
   // Returns true when all model paths and backend credentials match (ignoring runtime-only
   // image-enhancement flags that can be updated in place without reloading models).
   bool sameModels(const ModelDirs& o) const {
@@ -411,7 +416,7 @@ struct ModelDirs {
 
   bool operator==(const ModelDirs& o) const {
     return sameModels(o) && enhance == o.enhance && gridSensitivity == o.gridSensitivity &&
-           pdf == o.pdf && tableAlgorithm == o.tableAlgorithm;
+           pdf == o.pdf && tableAlgorithm == o.tableAlgorithm && cleanup == o.cleanup;
   }
   bool operator!=(const ModelDirs& o) const { return !(*this == o); }
 };
@@ -480,6 +485,9 @@ class Recognizer {
 
   // Updates VLM options; releases the cached VLM engine if device/model/endpoint changed.
   void setVlmOptions(const VlmOptions& vlm);
+
+  // Updates interactive image-cleanup settings in place without reloading models.
+  void setImageCleanup(const ImageCleanupConfig& cleanup);
 
   // The directory set this recognizer was constructed with.
   const ModelDirs& dirs() const;
