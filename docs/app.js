@@ -5,15 +5,16 @@
   const REPO_NAME = "Snap2Excel-PP";
   const GITHUB_DIRECT_LATEST = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/`;
   const GITHUB_RELEASE_LATEST_PAGE = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
+  const RAW_BASE = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/assets/`;
   const CF_PROXY_LATEST = "/releases/latest/download/";
 
   const ASSET_DESCRIPTIONS = {
-    "Snap2Excel-PP-win64.zip": "Windows x64 小体积主包（GUI 双模 + 推理运行时，CPU + Vulkan）",
-    "Snap2Excel-PP-cuda-vlm.zip": "CUDA VLM 加速包（MinerU Standard / Advanced 的 GPU 后端）",
-    "Snap2Excel-PP-cuda-ocr.zip": "CUDA OCR 加速包（GPU 版 Paddle + CUDA 11.8 / cuDNN 8.9）",
+    "Snap2Excel-PP-win64.zip": "Windows x64 小体积主包（双模 GUI + ONNX Runtime / OpenVINO / DirectML / Vulkan / PDFium）",
+    "Snap2Excel-PP-cuda-vlm.zip": "CUDA VLM 加速包（MinerU Standard / Advanced 的 CUDA 12 后端）",
+    "Snap2Excel-PP-cuda-ocr.zip": "CUDA OCR 加速包（ONNX Runtime CUDA 12 执行提供器）",
     "Snap2Excel-PP-win64-cuda-full.zip": "完整 CUDA 包（主包 + VLM GPU + OCR GPU）",
     "Snap2Excel-PP-win64-cuda-full.7z": "完整 CUDA 包（7z 压缩，主包 + VLM GPU + OCR GPU）",
-    "update.json": "软件本体自动更新清单（版本号、包名与 SHA-256）",
+    "update.json": "软件本体自动更新清单（版本号、变体清单与 SHA-256）",
   };
 
   const CUDA_VARIANTS = [
@@ -30,15 +31,47 @@
     { name: "update.json", size: 146 },
   ];
 
+  const STAGE_VIEWS = {
+    light: {
+      src: "assets/screenshot-light.png",
+      fallback: `${RAW_BASE}screenshot-light.png`,
+      file: "测试图.png · 43×15 密集表",
+      caption: "原生 Win32 + Direct2D 亮色界面实拍：43 行 × 15 列密集销售明细表，右侧逐单元格还原合并表头与区域分组。",
+      alt: "Snap2Excel-PP 亮色界面实拍：左侧识别配置、中间 43×15 密集表预览、右侧逐单元格还原结果",
+    },
+    dark: {
+      src: "assets/screenshot-dark.png",
+      fallback: `${RAW_BASE}screenshot-dark.png`,
+      file: "测试图.png · 暗色模式",
+      caption: "暗色主题跟随 Windows 系统自动切换（支持手动覆盖），长时间处理长表更护眼。",
+      alt: "Snap2Excel-PP 暗色界面实拍：暗色主题下的 43×15 密集表识别结果",
+    },
+    cleanup: {
+      src: "assets/cleanup-editor.png",
+      fallback: `${RAW_BASE}cleanup-editor.png`,
+      file: "11_强干扰_遮挡表_01.png · 60 FPS 无损清理",
+      caption: "全舞台 3 模式图像净化编辑器：支持一键去红章（保留章下黑字）、FFT 周期平铺去水印、智能画笔与裁剪旋转。",
+      alt: "Snap2Excel-PP 交互式图像净化编辑器实拍：全舞台工具栏、一键去红章与去水印",
+    },
+    pdf: {
+      src: "assets/pdf-workflow.png",
+      fallback: `${RAW_BASE}pdf-workflow.png`,
+      file: "3 页加密网银回单.pdf · 52×7 跨页合并",
+      caption: "多页与加密 PDF 工作流：电子版直接提取原生文本层（约 0.1 秒），自动跨页合并并去除重复表头与页眉脚。",
+      alt: "Snap2Excel-PP 多页加密 PDF 识别与跨页合并实拍",
+    },
+  };
+  const STAGE_ORDER = ["light", "dark", "cleanup", "pdf"];
+
   const state = {
     proxyAvailable: false,
-    routeMode: "direct", // "proxy" | "direct"
+    routeMode: "direct",
     tag: "v1.2.0",
     zipName: "Snap2Excel-PP-win64.zip",
     sha256: "",
     publishedAt: "",
     assets: DEFAULT_ASSETS.map((a) => ({ ...a })),
-    previewMode: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
+    activeView: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
   };
 
   function formatBytes(bytes) {
@@ -85,7 +118,6 @@
     return GITHUB_RELEASE_LATEST_PAGE;
   }
 
-  // Image fallback for GitHub Pages branch deploy without build-pages.sh
   function attachImageFallback(img, fallbackUrl) {
     if (!img || !fallbackUrl) return;
     img.onerror = () => {
@@ -95,31 +127,38 @@
     };
   }
 
-  // Theme & Screenshot Preview
-  const themeToggle = document.getElementById("theme-toggle");
+  // Interactive Multi-View Stage
   const previewImg = document.getElementById("hero-preview-img");
-  const previewButtons = document.querySelectorAll("[data-preview]");
+  const stageFileLabel = document.getElementById("stage-file-label");
+  const stageCaption = document.getElementById("stage-caption");
+  const stageButtons = document.querySelectorAll("[data-view]");
 
-  function setPreviewMode(mode) {
-    state.previewMode = mode === "dark" ? "dark" : "light";
-    previewButtons.forEach((btn) => {
-      const active = btn.dataset.preview === state.previewMode;
+  function setStageView(viewKey) {
+    const view = STAGE_VIEWS[viewKey] || STAGE_VIEWS.light;
+    state.activeView = STAGE_VIEWS[viewKey] ? viewKey : "light";
+    stageButtons.forEach((btn) => {
+      const active = btn.dataset.view === state.activeView;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", String(active));
     });
     if (previewImg) {
-      const targetSrc = state.previewMode === "dark" ? previewImg.dataset.darkSrc : previewImg.dataset.lightSrc;
-      const fallbackSrc =
-        state.previewMode === "dark" ? previewImg.dataset.darkFallback : previewImg.dataset.lightFallback;
       previewImg.dataset.fallbackApplied = "";
-      attachImageFallback(previewImg, fallbackSrc);
-      previewImg.src = targetSrc;
+      attachImageFallback(previewImg, view.fallback);
+      previewImg.src = view.src;
+      previewImg.alt = view.alt;
     }
+    if (stageFileLabel) stageFileLabel.textContent = view.file;
+    if (stageCaption) stageCaption.textContent = view.caption;
   }
 
-  const initialTheme = document.documentElement.getAttribute("data-theme") || "light";
-  setPreviewMode(initialTheme);
+  setStageView(state.activeView);
 
+  stageButtons.forEach((btn) => {
+    btn.addEventListener("click", () => setStageView(btn.dataset.view));
+  });
+
+  // Theme Toggle (syncs light/dark stage view if currently on light/dark)
+  const themeToggle = document.getElementById("theme-toggle");
   if (themeToggle) {
     themeToggle.addEventListener("click", () => {
       const current = document.documentElement.getAttribute("data-theme") || "light";
@@ -130,18 +169,50 @@
       } catch {
         // Ignore storage errors
       }
-      setPreviewMode(next);
+      if (state.activeView === "light" || state.activeView === "dark") {
+        setStageView(next);
+      }
     });
   }
 
-  previewButtons.forEach((btn) => {
-    btn.addEventListener("click", () => setPreviewMode(btn.dataset.preview));
+  // Interactive 4-Engine Workbench
+  const engineButtons = document.querySelectorAll("[data-engine]");
+  engineButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.engine;
+      engineButtons.forEach((b) => {
+        const active = b.dataset.engine === key;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      document.querySelectorAll(".engine-panel").forEach((panel) => {
+        panel.classList.toggle("active", panel.id === `engine-${key}`);
+      });
+    });
   });
 
+  // Workflow Tabs
+  const tabButtons = document.querySelectorAll("[data-tab]");
+  tabButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      tabButtons.forEach((b) => {
+        const active = b.dataset.tab === target;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      document.querySelectorAll(".tab-panel").forEach((panel) => {
+        panel.classList.toggle("active", panel.id === `tab-${target}`);
+      });
+    });
+  });
+
+  // Fallback for other media images
   const mergedDemoImg = document.getElementById("merged-demo-img");
-  if (mergedDemoImg) {
-    attachImageFallback(mergedDemoImg, mergedDemoImg.dataset.fallback);
-  }
+  const archImg = document.getElementById("arch-img");
+  [mergedDemoImg, archImg].forEach((img) => {
+    if (img) attachImageFallback(img, img.dataset.fallback);
+  });
 
   // Lightbox
   const lightbox = document.getElementById("lightbox");
@@ -165,43 +236,33 @@
     lightbox.setAttribute("aria-hidden", "true");
   }
 
-  [previewImg, mergedDemoImg].forEach((img) => {
-    if (img) {
-      img.addEventListener("click", () => openLightbox(img));
-    }
+  [previewImg, mergedDemoImg, archImg].forEach((img) => {
+    if (img) img.addEventListener("click", () => openLightbox(img));
   });
 
   if (heroZoomBtn && previewImg) {
     heroZoomBtn.addEventListener("click", () => openLightbox(previewImg));
   }
 
-  if (lightboxClose) {
-    lightboxClose.addEventListener("click", closeLightbox);
-  }
-
+  if (lightboxClose) lightboxClose.addEventListener("click", closeLightbox);
   if (lightbox) {
     lightbox.addEventListener("click", (e) => {
       if (e.target === lightbox) closeLightbox();
     });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeLightbox();
-    });
   }
 
-  // Tabs
-  const tabButtons = document.querySelectorAll("[data-tab]");
-  tabButtons.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      tabButtons.forEach((b) => {
-        const active = b.dataset.tab === target;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", String(active));
-      });
-      document.querySelectorAll(".tab-panel").forEach((panel) => {
-        panel.classList.toggle("active", panel.id === `tab-${target}`);
-      });
-    });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeLightbox();
+      return;
+    }
+    if (lightbox && lightbox.classList.contains("open")) return;
+    if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      const idx = STAGE_ORDER.indexOf(state.activeView);
+      const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + STAGE_ORDER.length) % STAGE_ORDER.length;
+      setStageView(STAGE_ORDER[nextIdx]);
+    }
   });
 
   // Clipboard helper
@@ -211,14 +272,10 @@
     try {
       await navigator.clipboard.writeText(text);
       btn.textContent = successLabel;
-      setTimeout(() => {
-        btn.textContent = prev;
-      }, 1500);
+      setTimeout(() => { btn.textContent = prev; }, 1500);
     } catch {
       btn.textContent = "复制失败";
-      setTimeout(() => {
-        btn.textContent = prev;
-      }, 1500);
+      setTimeout(() => { btn.textContent = prev; }, 1500);
     }
   }
 
@@ -258,7 +315,7 @@
     const heroRouteText = document.getElementById("hero-route-text");
     if (heroRouteTag) heroRouteTag.classList.toggle("is-proxy", usingProxy);
     if (heroRouteText) {
-      heroRouteText.textContent = usingProxy ? "CF 中转就绪" : "GitHub 直连";
+      heroRouteText.textContent = usingProxy ? "CF 边缘中转就绪" : "GitHub 直连";
     }
 
     const latestBadge = document.getElementById("latest-version-badge");
@@ -284,6 +341,7 @@
         ? `下载 ${zipAsset.name} (${zipSize})`
         : `下载 ${zipAsset.name}`;
     }
+
     for (const [id, assetName, label] of CUDA_VARIANTS) {
       const btn = document.getElementById(id);
       if (!btn) continue;
@@ -301,6 +359,7 @@
         btn.style.display = "none";
       }
     }
+
     if (latestPageBtn) latestPageBtn.href = getReleasePageUrl();
 
     if (routeStatusText) {
@@ -335,7 +394,7 @@
           const desc = ASSET_DESCRIPTIONS[asset.name] || "Release 发布资产";
           return `
             <a class="manifest-row" href="${escapeHtml(href)}">
-              <div class="manifest-file">
+              <div>
                 <span class="manifest-name">${escapeHtml(asset.name)}</span>
                 <span class="manifest-desc">${escapeHtml(desc)}</span>
               </div>
@@ -380,13 +439,6 @@
     });
   }
 
-  /**
-   * Release metadata comes from ./release-meta.json, written at build time by
-   * scripts/build-pages.sh straight from GitHub. The page therefore issues no
-   * /releases/* requests while loading (each one would bill a Workers request);
-   * only an actual download goes through the relay, and only when the build
-   * marked the relay as available.
-   */
   async function initReleases() {
     try {
       const metaResp = await fetch("release-meta.json", { headers: { Accept: "application/json" } });

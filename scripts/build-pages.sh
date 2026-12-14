@@ -14,7 +14,7 @@ RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
 
 mkdir -p "${DOCS_ASSETS_DIR}"
 
-for img in screenshot-light.png screenshot-dark.png merged-cells-demo.png; do
+for img in screenshot-light.png screenshot-dark.png cleanup-editor.png pdf-workflow.png merged-cells-demo.png architecture-pipeline.png; do
   if [ -f "${ROOT_DIR}/assets/${img}" ]; then
     cp "${ROOT_DIR}/assets/${img}" "${DOCS_ASSETS_DIR}/${img}"
   fi
