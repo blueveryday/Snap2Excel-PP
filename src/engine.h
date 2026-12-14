@@ -193,7 +193,18 @@ struct OvAvailableDevices {
   size_t size;
 };
 
+struct OvDimension {
+  int64_t min;
+  int64_t max;
+};
+
+struct OvPartialShape {
+  OvDimension rank;
+  OvDimension* dims;
+};
+
 struct OvCoreOpaque;
+struct OvModelOpaque;
 struct OvCompiledModelOpaque;
 struct OvInferRequestOpaque;
 struct OvTensorOpaque;
@@ -235,6 +246,14 @@ struct OpenVinoApi {
   using ShapeFreeFn = Status(__cdecl*)(OvShape*);
   using CoreGetAvailDevsFn = Status(__cdecl*)(const OvCoreOpaque*, OvAvailableDevices*);
   using AvailDevsFreeFn = void(__cdecl*)(OvAvailableDevices*);
+  using CoreReadModelUniFn = Status(__cdecl*)(const OvCoreOpaque*, const wchar_t*, const wchar_t*,
+                                              OvModelOpaque**);
+  using ModelReshapeSingleFn = Status(__cdecl*)(const OvModelOpaque*, OvPartialShape);
+  using ModelFreeFn = void(__cdecl*)(OvModelOpaque*);
+  using CoreCompileModelFn = Status(__cdecl*)(const OvCoreOpaque*, const OvModelOpaque*, const char*,
+                                              size_t, OvCompiledModelOpaque**, ...);
+  using PartialShapeStaticFn = Status(__cdecl*)(int64_t, const int64_t*, OvPartialShape*);
+  using PartialShapeFreeFn = void(__cdecl*)(OvPartialShape*);
 
   HMODULE dll = nullptr;
   OvCoreOpaque* core = nullptr;
@@ -267,6 +286,12 @@ struct OpenVinoApi {
   ShapeFreeFn shapeFree = nullptr;
   CoreGetAvailDevsFn coreGetAvailDevs = nullptr;
   AvailDevsFreeFn availDevsFree = nullptr;
+  CoreReadModelUniFn coreReadModelUni = nullptr;
+  ModelReshapeSingleFn modelReshapeSingle = nullptr;
+  ModelFreeFn modelFree = nullptr;
+  CoreCompileModelFn coreCompileModel = nullptr;
+  PartialShapeStaticFn partialShapeStatic = nullptr;
+  PartialShapeFreeFn partialShapeFree = nullptr;
 
   static OpenVinoApi& instance() {
     static OpenVinoApi api;
@@ -313,6 +338,12 @@ struct OpenVinoApi {
     if (!ok) return;
     load(coreGetAvailDevs, "ov_core_get_available_devices");
     load(availDevsFree, "ov_available_devices_free");
+    load(coreReadModelUni, "ov_core_read_model_unicode");
+    load(modelReshapeSingle, "ov_model_reshape_single_input");
+    load(modelFree, "ov_model_free");
+    load(coreCompileModel, "ov_core_compile_model");
+    load(partialShapeStatic, "ov_partial_shape_create_static");
+    load(partialShapeFree, "ov_partial_shape_free");
     if (coreCreate(&core) == kOk && core != nullptr) {
       ready = true;
       if (!dir.empty()) {
@@ -412,6 +443,8 @@ struct EngineOptions {
   PaddleDevice device = PaddleDevice::Auto;
   int gpuId = 0;
   int gpuMemMB = 200;
+  // Optional static input shape (e.g. {16, 3, 48, 320}) for OpenVINO GPU fast-path.
+  std::vector<int64_t> staticInputShape;
 };
 
 struct ModelEngineOptions {
@@ -505,7 +538,33 @@ class Engine {
       detail::OvCompiledModelOpaque* compiled = nullptr;
       int st = -1;
       if (useGpu) {
-        if (!ov.cacheDirUtf8.empty()) {
+        if (!opt.staticInputShape.empty() && ov.coreReadModelUni && ov.modelReshapeSingle &&
+            ov.modelFree && ov.coreCompileModel && ov.partialShapeStatic && ov.partialShapeFree) {
+          detail::OvModelOpaque* model = nullptr;
+          if (ov.coreReadModelUni(ov.core, onnxPath_.c_str(), nullptr, &model) ==
+                  detail::OpenVinoApi::kOk &&
+              model) {
+            detail::OvPartialShape ps{};
+            if (ov.partialShapeStatic((int64_t)opt.staticInputShape.size(),
+                                      opt.staticInputShape.data(),
+                                      &ps) == detail::OpenVinoApi::kOk) {
+              if (ov.modelReshapeSingle(model, ps) == detail::OpenVinoApi::kOk) {
+                if (!ov.cacheDirUtf8.empty()) {
+                  st = ov.coreCompileModel(ov.core, model, "GPU", 6, &compiled,
+                                           "INFERENCE_PRECISION_HINT", precHint,
+                                           "PERFORMANCE_HINT", "THROUGHPUT",
+                                           "CACHE_DIR", ov.cacheDirUtf8.c_str());
+                } else {
+                  st = ov.coreCompileModel(ov.core, model, "GPU", 4, &compiled,
+                                           "INFERENCE_PRECISION_HINT", precHint,
+                                           "PERFORMANCE_HINT", "THROUGHPUT");
+                }
+              }
+              ov.partialShapeFree(&ps);
+            }
+            ov.modelFree(model);
+          }
+        } else if (!ov.cacheDirUtf8.empty()) {
           st = ov.compileFileUni(ov.core, onnxPath_.c_str(), "GPU", 4, &compiled,
                                  "INFERENCE_PRECISION_HINT", precHint,
                                  "CACHE_DIR", ov.cacheDirUtf8.c_str());
@@ -580,7 +639,12 @@ class Engine {
                                      onnxPath_.find(L"_det/") != std::wstring::npos);
       const bool isRec = onnxPath_.find(L"_rec\\") != std::wstring::npos ||
                          onnxPath_.find(L"_rec/") != std::wstring::npos;
-      if (isCell) {
+      if (!opt.staticInputShape.empty()) {
+        if (tryBuildOpenVino(true, "f16")) {
+          usingGpu_ = true;
+          return;
+        }
+      } else if (isCell) {
         if (tryBuildOpenVino(true, "f32")) {
           usingGpu_ = true;
           return;
@@ -743,11 +807,8 @@ class Engine {
   // Creates an independent inference session for concurrent worker execution (e.g. RecModel).
   // Separate 1-thread ORT sessions avoid CPU memory-arena mutex contention across workers.
   Engine clone() const {
-    if (usingGpu_) {
-      return *this;
-    }
-    Engine e(*this);
     if (ov_) {
+      Engine e(*this);
       auto& ov = detail::OpenVinoApi::instance();
       detail::OvInferRequestOpaque* req = nullptr;
       if (ov.compiledCreateReq(ov_->compiled, &req) == detail::OpenVinoApi::kOk && req) {
@@ -758,6 +819,10 @@ class Engine {
         return e;
       }
     }
+    if (usingGpu_) {
+      return *this;
+    }
+    Engine e(*this);
     Ort::SessionOptions so;
     so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
     so.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
