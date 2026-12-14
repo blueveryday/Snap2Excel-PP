@@ -8518,14 +8518,15 @@ void loadHotkeySettings() {
   readBool("enhanceDenoiseSharpen", g->enhance.denoiseSharpen);
   int v = 0;
   if (readInt("preprocessMode", v)) {
-    if (v <= static_cast<int>(tr::PreprocessMode::Auto) ||
-        v > static_cast<int>(tr::PreprocessMode::LowQuality)) {
+    if (v == static_cast<int>(tr::PreprocessMode::Manual)) {
+      g->enhance.mode = tr::PreprocessMode::Manual;
+    } else if (v == static_cast<int>(tr::PreprocessMode::Auto) ||
+               v < static_cast<int>(tr::PreprocessMode::Manual) ||
+               v > static_cast<int>(tr::PreprocessMode::LowQuality)) {
       const bool keepOrient = g->enhance.autoOrient;
       g->enhance = tr::EnhanceOptions{};
       g->enhance.autoOrient = keepOrient;
       g->enhance.mode = tr::PreprocessMode::Auto;
-    } else if (v == static_cast<int>(tr::PreprocessMode::Manual)) {
-      g->enhance.mode = tr::PreprocessMode::Manual;
     } else {
       g->enhance = tr::EnhanceOptions::forPreset(static_cast<tr::PreprocessMode>(v),
                                                  g->enhance.autoOrient);

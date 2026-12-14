@@ -285,7 +285,8 @@ struct EnhanceOptions {
     return cropMargins == o.cropMargins && invertDarkMode == o.invertDarkMode &&
            deskew == o.deskew && refineLowConf == o.refineLowConf &&
            colorRules == o.colorRules && removeWatermark == o.removeWatermark &&
-           autoOrient == o.autoOrient && mode == o.mode;
+           denoiseSharpen == o.denoiseSharpen && autoOrient == o.autoOrient &&
+           mode == o.mode;
   }
   bool operator!=(const EnhanceOptions& o) const { return !(*this == o); }
 };
