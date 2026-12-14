@@ -26,6 +26,15 @@ enum class CleanupStrokeKind {
   Erase = 0,    // cover annotations/logos/noise with local paper background
   Scope = 1,    // restrict color/stamp/watermark cleanup to painted area
   Protect = 2,  // protect region from all cleanup (restore original pixels)
+  SmartErase = 3,  // smart brush: auto-classifies red stamp / colored stamp / watermark / smudge under stroke
+};
+
+enum class SmartStrokeType {
+  Auto = 0,
+  RedStamp = 1,
+  ColorSample = 2,
+  Watermark = 3,
+  HardErase = 4,
 };
 
 struct ColorSample {
@@ -51,10 +60,12 @@ struct CleanupStroke {
   std::vector<cv::Point2f> pts;  // normalized [0, 1] coordinates in rotated image
   float radiusNorm = 0.020f;     // radius relative to min(width, height)
   CleanupStrokeKind kind = CleanupStrokeKind::Erase;
+  SmartStrokeType smartType = SmartStrokeType::Auto;
+  ColorSample smartSample;
 
   bool operator==(const CleanupStroke& o) const {
-    if (kind != o.kind || std::fabs(radiusNorm - o.radiusNorm) > 1e-5f ||
-        pts.size() != o.pts.size())
+    if (kind != o.kind || smartType != o.smartType || smartSample != o.smartSample ||
+        std::fabs(radiusNorm - o.radiusNorm) > 1e-5f || pts.size() != o.pts.size())
       return false;
     for (size_t i = 0; i < pts.size(); ++i) {
       if (std::fabs(pts[i].x - o.pts[i].x) > 1e-4f ||
@@ -91,6 +102,7 @@ struct ImageCleanupConfig {
   bool hasScopeStrokes() const { return hasStrokesOfKind(CleanupStrokeKind::Scope); }
   bool hasEraseStrokes() const { return hasStrokesOfKind(CleanupStrokeKind::Erase); }
   bool hasProtectStrokes() const { return hasStrokesOfKind(CleanupStrokeKind::Protect); }
+  bool hasSmartEraseStrokes() const { return hasStrokesOfKind(CleanupStrokeKind::SmartErase); }
 
   bool hasValidCrop() const {
     return hasCrop && (cropX1 - cropX0) >= 0.02f && (cropY1 - cropY0) >= 0.02f &&
@@ -98,8 +110,8 @@ struct ImageCleanupConfig {
   }
 
   bool isActive() const {
-    return !colorSamples.empty() || hasEraseStrokes() || autoWatermark || autoRedStamp ||
-           hasValidCrop() || (rotateQuarter % 4) != 0;
+    return !colorSamples.empty() || hasEraseStrokes() || hasSmartEraseStrokes() || autoWatermark ||
+           autoRedStamp || hasValidCrop() || (rotateQuarter % 4) != 0;
   }
 
   bool operator==(const ImageCleanupConfig& o) const {
@@ -520,6 +532,95 @@ inline SmartCleanupSuggestion autoDetectInterference(const CleanupPrecompCache& 
   return res;
 }
 
+// Fast O(N_pts) bounding box for a single stroke (padded by stroke radius + 2px).
+inline cv::Rect strokeBoundingRect(const CleanupStroke& st, int w, int h) {
+  if (st.pts.empty() || w <= 0 || h <= 0) return cv::Rect();
+  const int rad = std::max(2, (int)std::lround(st.radiusNorm * (float)std::min(w, h))) + 2;
+  int x0 = w, y0 = h, x1 = 0, y1 = 0;
+  for (const auto& pt : st.pts) {
+    const int px = (int)std::lround(std::clamp(pt.x, 0.0f, 1.0f) * (float)(w - 1));
+    const int py = (int)std::lround(std::clamp(pt.y, 0.0f, 1.0f) * (float)(h - 1));
+    x0 = std::min(x0, px - rad);
+    y0 = std::min(y0, py - rad);
+    x1 = std::max(x1, px + rad + 1);
+    y1 = std::max(y1, py + rad + 1);
+  }
+  x0 = std::clamp(x0, 0, w);
+  y0 = std::clamp(y0, 0, h);
+  x1 = std::clamp(x1, x0, w);
+  y1 = std::clamp(y1, y0, h);
+  return cv::Rect(x0, y0, x1 - x0, y1 - y0);
+}
+
+// Analyze pixels under a single SmartErase stroke to auto-classify what the user painted over
+// (red stamp, colored stamp/watermark, light gray watermark, or dark smudge/annotation).
+inline SmartStrokeType analyzeSmartStroke(const CleanupPrecompCache& cache,
+                                          CleanupStroke* stroke) {
+  if (!cache.valid() || !stroke || stroke->pts.empty()) return SmartStrokeType::HardErase;
+  const int h = cache.workBgr.rows, w = cache.workBgr.cols;
+  std::vector<CleanupStroke> one{*stroke};
+  cv::Mat mask = editor_detail::rasterizeStrokesMask(one, CleanupStrokeKind::SmartErase, w, h);
+  cv::Rect bb = strokeBoundingRect(*stroke, w, h);
+  if (bb.width <= 0 || bb.height <= 0) {
+    stroke->smartType = SmartStrokeType::HardErase;
+    return stroke->smartType;
+  }
+
+  int redCount = 0;
+  int colorCount = 0;
+  int wmCount = 0;
+  int darkCount = 0;
+  int64_t sumB = 0, sumG = 0, sumR = 0;
+  for (int y = bb.y; y < bb.y + bb.height; ++y) {
+    const uchar* mp = mask.ptr<uchar>(y);
+    const uchar* p = cache.workBgr.ptr<uchar>(y);
+    const uchar* bgp = cache.bg.ptr<uchar>(y);
+    const uchar* gp = cache.gray.ptr<uchar>(y);
+    const uchar* lp = cache.lab.ptr<uchar>(y);
+    const uchar* gdp = cache.guard.ptr<uchar>(y);
+    for (int x = bb.x; x < bb.x + bb.width; ++x) {
+      if (mp[x] == 0) continue;
+      const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+      const int bgDiff = std::abs(b - (int)bgp[3 * x]) + std::abs(g - (int)bgp[3 * x + 1]) +
+                         std::abs(r - (int)bgp[3 * x + 2]);
+      if (bgDiff < 20) continue;
+      const int maxGB = std::max(g, b);
+      const float ca = (float)lp[3 * x + 1] - 128.0f;
+      const float cb = (float)lp[3 * x + 2] - 128.0f;
+      const float chromaSq = ca * ca + cb * cb;
+      if (r >= 115 && (r - maxGB) >= 34 && maxGB <= 232) {
+        ++redCount;
+      } else if (chromaSq >= 18.0f * 18.0f && gp[x] >= 55) {
+        ++colorCount;
+        sumB += b;
+        sumG += g;
+        sumR += r;
+      } else if (gdp[x] == 0 && gp[x] >= 130 &&
+                 gp[x] <= ((bgp[3 * x] + bgp[3 * x + 1] * 2 + bgp[3 * x + 2]) >> 2) - 8) {
+        ++wmCount;
+      } else if (gp[x] < 130) {
+        ++darkCount;
+      }
+    }
+  }
+
+  if (redCount >= 18 && redCount * 2 >= colorCount) {
+    stroke->smartType = SmartStrokeType::RedStamp;
+  } else if (colorCount >= 18) {
+    stroke->smartType = SmartStrokeType::ColorSample;
+    stroke->smartSample = editor_detail::makeColorSampleFromBgr(
+        (uint8_t)std::clamp<int64_t>(sumB / colorCount, 0, 255),
+        (uint8_t)std::clamp<int64_t>(sumG / colorCount, 0, 255),
+        (uint8_t)std::clamp<int64_t>(sumR / colorCount, 0, 255), stroke->pts.front().x,
+        stroke->pts.front().y);
+  } else if (wmCount >= 24 && wmCount >= darkCount / 2) {
+    stroke->smartType = SmartStrokeType::Watermark;
+  } else {
+    stroke->smartType = SmartStrokeType::HardErase;
+  }
+  return stroke->smartType;
+}
+
 // Fast cleanup execution using precomputed cache (runs in ~3..10 ms on 1280px preview).
 inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
                                      const ImageCleanupConfig& cfg, bool applyCrop) {
@@ -529,6 +630,7 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
 
   const int h = img.rows, w = img.cols;
   const bool needColorPass = !cfg.colorSamples.empty() || cfg.autoRedStamp || cfg.autoWatermark;
+  const bool needSmartPass = cfg.hasSmartEraseStrokes();
   const bool needErasePass = cfg.hasEraseStrokes();
   const bool needProtectPass = cfg.hasProtectStrokes();
   const bool hasScope = cfg.hasScopeStrokes();
@@ -664,6 +766,119 @@ inline cv::Mat applyImageCleanupFast(const CleanupPrecompCache& cache,
         cv::dilate(wmMask, wmMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
         if (hasScope) cv::bitwise_and(wmMask, scopeMask, wmMask);
         editor_detail::cleanNeutralWatermarkBlend(img, cache.bg, wmMask, guard);
+      }
+    }
+  }
+
+  // 3.5) SmartErase brush strokes: locally clean only the detected interference under each stroke
+  // while automatically preserving dark text & table borders.
+  if (needSmartPass) {
+    const cv::Mat& guard = cfg.protectText ? cache.guard : cv::Mat();
+    cv::Mat curGray, curLab;
+    cv::cvtColor(img, curGray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(img, curLab, cv::COLOR_BGR2Lab);
+    for (const auto& stRaw : cfg.strokes) {
+      if (stRaw.kind != CleanupStrokeKind::SmartErase || stRaw.pts.empty()) continue;
+      CleanupStroke st = stRaw;
+      if (st.smartType == SmartStrokeType::Auto) {
+        analyzeSmartStroke(cache, &st);
+      }
+      std::vector<CleanupStroke> one{st};
+      cv::Mat sMask = editor_detail::rasterizeStrokesMask(one, CleanupStrokeKind::SmartErase, w, h);
+      cv::Rect bb = strokeBoundingRect(st, w, h);
+      if (bb.width <= 0 || bb.height <= 0) continue;
+      const int x0 = bb.x, y0 = bb.y, x1 = bb.x + bb.width, y1 = bb.y + bb.height;
+
+      if (st.smartType == SmartStrokeType::RedStamp) {
+        cv::Mat redMask = cv::Mat::zeros(h, w, CV_8U);
+        const int minRedDiff = std::clamp((int)std::lround(42.0f - (tol - 28.0f) * 0.55f), 14, 52);
+        const int minR = std::clamp((int)std::lround(120.0f - (tol - 28.0f) * 0.65f), 80, 145);
+        for (int y = y0; y < y1; ++y) {
+          const uchar* mp = sMask.ptr<uchar>(y);
+          const uchar* p = img.ptr<uchar>(y);
+          uchar* dst = redMask.ptr<uchar>(y);
+          for (int x = x0; x < x1; ++x) {
+            if (mp[x] == 0) continue;
+            const int b = p[3 * x], g = p[3 * x + 1], r = p[3 * x + 2];
+            const int maxGB = std::max(g, b);
+            if (r >= minR && (r - maxGB) >= minRedDiff && maxGB <= 235) dst[x] = 255;
+          }
+        }
+        if (cv::countNonZero(redMask) > 0) {
+          cv::dilate(redMask, redMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
+          cv::bitwise_and(redMask, sMask, redMask);
+          editor_detail::cleanChromaStampChannelRecovery(img, cache.bg, redMask, 2);
+        }
+      } else if (st.smartType == SmartStrokeType::ColorSample) {
+        cv::Mat cMask = cv::Mat::zeros(h, w, CV_8U);
+        const float maxDist = tol * 1.25f;
+        const float maxDistSq = maxDist * maxDist;
+        const float minPxChromaSq = std::pow(std::min(10.0f, st.smartSample.chroma * 0.35f), 2.0f);
+        for (int y = y0; y < y1; ++y) {
+          const uchar* mp = sMask.ptr<uchar>(y);
+          const uchar* lp = curLab.ptr<uchar>(y);
+          const uchar* bgp = cache.bg.ptr<uchar>(y);
+          const uchar* p = img.ptr<uchar>(y);
+          uchar* dst = cMask.ptr<uchar>(y);
+          for (int x = x0; x < x1; ++x) {
+            if (mp[x] == 0) continue;
+            const int bgDiff = std::abs((int)p[3 * x] - (int)bgp[3 * x]) +
+                               std::abs((int)p[3 * x + 1] - (int)bgp[3 * x + 1]) +
+                               std::abs((int)p[3 * x + 2] - (int)bgp[3 * x + 2]);
+            if (bgDiff < 18) continue;
+            const float dL = ((float)lp[3 * x] - st.smartSample.labL) * 0.50f;
+            const float dA = ((float)lp[3 * x + 1] - st.smartSample.labA) * 1.35f;
+            const float dB = ((float)lp[3 * x + 2] - st.smartSample.labB) * 1.35f;
+            if (dL * dL + dA * dA + dB * dB <= maxDistSq) {
+              const float ca = (float)lp[3 * x + 1] - 128.0f;
+              const float cb = (float)lp[3 * x + 2] - 128.0f;
+              if (ca * ca + cb * cb >= minPxChromaSq) dst[x] = 255;
+            }
+          }
+        }
+        if (cv::countNonZero(cMask) > 0) {
+          cv::dilate(cMask, cMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
+          cv::bitwise_and(cMask, sMask, cMask);
+          editor_detail::cleanChromaStampChannelRecovery(img, cache.bg, cMask,
+                                                         st.smartSample.bestChannel);
+        }
+      } else if (st.smartType == SmartStrokeType::Watermark) {
+        cv::Mat wmMask = cv::Mat::zeros(h, w, CV_8U);
+        const int minGray = std::clamp((int)std::lround(170.0f - (tol - 20.0f) * 1.15f), 105, 195);
+        for (int y = y0; y < y1; ++y) {
+          const uchar* mp = sMask.ptr<uchar>(y);
+          const uchar* gp = curGray.ptr<uchar>(y);
+          const uchar* bgp = cache.bg.ptr<uchar>(y);
+          uchar* dst = wmMask.ptr<uchar>(y);
+          for (int x = x0; x < x1; ++x) {
+            if (mp[x] == 0) continue;
+            const int bgLum = (bgp[3 * x] + bgp[3 * x + 1] * 2 + bgp[3 * x + 2]) >> 2;
+            if (gp[x] >= minGray && gp[x] <= bgLum - 6) dst[x] = 255;
+          }
+        }
+        if (cv::countNonZero(wmMask) > 0) {
+          cv::dilate(wmMask, wmMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
+          cv::bitwise_and(wmMask, sMask, wmMask);
+          editor_detail::cleanNeutralWatermarkBlend(img, cache.bg, wmMask, guard);
+        }
+      } else {
+        cv::Mat softMask;
+        cv::GaussianBlur(sMask, softMask, cv::Size(3, 3), 0);
+        for (int y = y0; y < y1; ++y) {
+          uchar* p = img.ptr<uchar>(y);
+          const uchar* bgp = cache.bg.ptr<uchar>(y);
+          const uchar* mp = softMask.ptr<uchar>(y);
+          for (int x = x0; x < x1; ++x) {
+            if (mp[x] == 0) continue;
+            const float alpha = (float)mp[x] * (1.0f / 255.0f);
+            for (int c = 0; c < 3; ++c) {
+              const float orig = (float)p[3 * x + c];
+              const float target = (float)bgp[3 * x + c];
+              p[3 * x + c] =
+                  (uchar)std::clamp((int)std::lround(orig * (1.0f - alpha) + target * alpha), 0, 255);
+            }
+          }
+        }
       }
     }
   }

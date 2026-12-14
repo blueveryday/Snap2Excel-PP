@@ -370,17 +370,14 @@ constexpr int kCtrlToggleAutoRec = 161;        // quick toggle: auto-recognize o
 constexpr int kCtrlAdvancedToggle = 162;       // collapsible accordion button for expert model controls
 constexpr int kCtrlResultRunNow = 163;         // centered CTA button in result card when ready to run
 constexpr int kCtrlEditToggle = 164;           // toggle interactive image cleanup toolbar
-constexpr int kCtrlEditToolPan = 165;          // pan/view tool
-constexpr int kCtrlEditToolEyedrop = 166;      // eyedropper watermark/stamp color picker
-constexpr int kCtrlEditToolErase = 167;        // direct erase brush
-constexpr int kCtrlEditToolScope = 168;        // scope-limit brush for color/stamp removal
-constexpr int kCtrlEditToolCrop = 169;         // rectangular ROI crop tool
+constexpr int kCtrlEditModeSmart = 165;        // smart erase brush mode (default)
+constexpr int kCtrlEditModeErase = 166;        // hard paper-fill eraser mode
+constexpr int kCtrlEditModeCrop = 167;         // crop & rotate mode
 constexpr int kCtrlEditAutoRed = 170;          // 1-click channel-recovery red stamp removal
 constexpr int kCtrlEditAutoWm = 171;           // 1-click light/gray watermark removal
 constexpr int kCtrlEditRotate = 172;           // rotate image 90 deg clockwise
-constexpr int kCtrlEditSmart = 173;            // 1-click AI/CV auto-detect & clean interference
-constexpr int kCtrlEditToolProtect = 174;      // protect/restore original brush
-constexpr int kCtrlEditCompare = 175;          // hold-to-compare original vs cleaned
+constexpr int kCtrlEditCropApply = 173;        // apply crop & exit crop mode
+constexpr int kCtrlEditCropCancel = 174;       // cancel crop edits
 constexpr int kCtrlEditUndo = 176;             // undo last cleanup edit (Ctrl+Z)
 constexpr int kCtrlEditReset = 177;            // reset all interactive edits
 constexpr int kCtrlEditPdfAll = 178;           // apply cleanup settings to all PDF pages
@@ -936,8 +933,11 @@ struct Layout {
   D2D1_RECT_F previewEditBar{};
   D2D1_RECT_F previewEditTolLabel{};
   D2D1_RECT_F previewEditSlider{};
-  D2D1_RECT_F previewEditSwatches{};
   D2D1_RECT_F previewEditHint{};
+  D2D1_RECT_F previewComparePill{};
+  D2D1_RECT_F previewSmartBanner{};
+  D2D1_RECT_F previewSmartApplyBtn{};
+  D2D1_RECT_F previewSmartCloseBtn{};
   D2D1_RECT_F previewCanvas{};
   D2D1_RECT_F previewClickZone{};
   D2D1_RECT_F previewZoomDock{};
@@ -1071,37 +1071,46 @@ struct AppState {
   // Interactive Image Cleanup & Live Preview
   enum class EditTool {
     Pan = 0,
-    Eyedropper = 1,
+    SmartBrush = 1,
     EraseBrush = 2,
-    ProtectBrush = 3,
-    ScopeBrush = 4,
-    Crop = 5,
+    Crop = 3,
   };
   enum class CropDragMode { None = 0, NewBox, Move, TL, TR, BL, BR, Left, Right, Top, Bottom };
   bool editBarOpen = false;
-  bool editCompareOrig = false;
   bool editCompareHolding = false;
+  bool compareSplitMode = false;
+  bool compareSplitDragging = false;
+  float compareSplitX = 0.5f;  // normalized [0.05..0.95] vertical curtain position on image
+  bool comparePillHot = false;
   EditTool editTool = EditTool::Pan;
-  float editBrushRadiusNorm = 0.022f;
+  float editBrushRadiusNorm = 0.026f;
   tr::ImageCleanupConfig imageCleanup;
+  tr::ImageCleanupConfig cropBackupConfig;
+  bool hasCropBackup = false;
   std::vector<tr::ImageCleanupConfig> editUndoStack;
   tr::CleanupPrecompCache previewCleanupCache;
   tr::SmartCleanupSuggestion smartHint;
+  // Contextual floating banner after a SmartBrush stroke or initial interference detection
+  enum class SmartBannerKind { None = 0, AutoDetected, RedStamp, ColorSample, Watermark };
+  SmartBannerKind smartBannerKind = SmartBannerKind::None;
+  tr::ColorSample smartBannerSample{};
+  std::wstring smartBannerText;
+  bool smartBannerApplyHot = false;
+  bool smartBannerCloseHot = false;
   cv::Mat previewRawBgr;
+  ID2D1Bitmap* previewOrigWorkBmp = nullptr;
   ID2D1Bitmap* previewEditedBmp = nullptr;
   bool editingStroke = false;
+  bool rightRestoringStroke = false;
   bool editingCrop = false;
   CropDragMode cropDragMode = CropDragMode::None;
   D2D1_RECT_F cropOrigBox{};
   D2D1_POINT_2F cropStartNorm{};
   bool editSliderDragging = false;
   bool editSliderHot = false;
-  int editHotSwatch = -1;
   bool spacePanActive = false;
   D2D1_POINT_2F previewHoverDip{};
   bool previewHoverInImg = false;
-  bool hoverSampleValid = false;
-  tr::ColorSample hoverSample{};
 
   // Drag & Drop and centered empty-preview click zone hover state
   FluentDropTarget* dropTarget = nullptr;
@@ -1594,6 +1603,7 @@ void discardDeviceResources(const char* reason, HRESULT hr, bool fallbackToWarp)
   stopPdfPreviewRender();
   clearPdfPreviewCache();
   release(g->previewEditedBmp);
+  release(g->previewOrigWorkBmp);
   if (g->previewBmp) {
     release(g->previewBmp);
     if (!g->imagePath.empty()) {
@@ -2717,28 +2727,26 @@ void initControls() {
 
   // Interactive image cleanup & live preview controls
   addChip(kCtrlEditToggle, L"清理",
-          L"展开或收起图像清理工具栏：智能一键清理、吸管去水印/红章、保护笔、框选裁剪并实时预览");
-  addBtn(kCtrlEditSmart, L"✨智能", BtnVariant::Accent, IconKind::None);
-  setTip(kCtrlEditSmart, L"自动检测图中的红章、蓝章与浅色水印并一键清理，可继续拖动滑块微调");
-  addChip(kCtrlEditToolEyedrop, L"吸管",
-          L"[1] 点击图片上的水印或印章颜色，智能分离去除（红/蓝章可还原压住的黑字）");
-  addChip(kCtrlEditToolErase, L"擦除", L"[2] 拖拽涂抹直接擦除杂物、批注或页码（Shift+滚轮调粗细）");
-  addChip(kCtrlEditToolProtect, L"保护",
-          L"[3] 涂抹任意区域恢复原图，防止误伤正文、数字或彩色表头");
-  addChip(kCtrlEditToolScope, L"限定",
-          L"[4] 涂抹圈出局部作用域：吸管/去红章/去水印仅在涂抹区内生效");
-  addChip(kCtrlEditToolCrop, L"裁剪", L"[5] 拖拽框选识别区域，支持拖拽四角/四边微调与整体移动");
-  addChip(kCtrlEditToolPan, L"平移", L"[6] 拖拽平移画面（任何工具下按住空格或鼠标中键也可随时平移）");
+          L"打开图像清理：智能涂抹去水印/红章、强力橡皮擦、裁剪旋转并实时对比预览");
+  addChip(kCtrlEditModeSmart, L"智能消除",
+          L"[1] 涂抹水印或红/蓝章即可自动识别消除并保护黑字；右键涂抹可恢复原图");
+  addChip(kCtrlEditModeErase, L"橡皮擦",
+          L"[2] 直接用周围纸色涂抹擦除杂物、批注或页码；右键涂抹可恢复原图");
+  addChip(kCtrlEditModeCrop, L"裁剪",
+          L"[3] 拖拽边角调整识别区域或旋转 90°，点「应用裁剪」立即生效");
   addChip(kCtrlEditAutoRed, L"去红章", L"一键智能去红章（红通道还原被印章压住的黑字）");
   addChip(kCtrlEditAutoWm, L"去水印", L"一键智能去除浅色/灰阶水印（保护正文和表格线）");
-  addBtn(kCtrlEditRotate, L"90°", BtnVariant::Subtle, IconKind::None);
+  addBtn(kCtrlEditRotate, L"旋转 90°", BtnVariant::Subtle, IconKind::None);
   setTip(kCtrlEditRotate, L"顺时针旋转 90°");
-  addChip(kCtrlEditCompare, L"按住对比", L"按住鼠标查看原图，松手立刻回到清理效果");
+  addBtn(kCtrlEditCropApply, L"应用裁剪", BtnVariant::Accent, IconKind::None);
+  setTip(kCtrlEditCropApply, L"应用当前裁剪与旋转结果 (Enter)");
+  addBtn(kCtrlEditCropCancel, L"取消", BtnVariant::Subtle, IconKind::None);
+  setTip(kCtrlEditCropCancel, L"放弃本次裁剪调整 (Esc)");
   addBtn(kCtrlEditUndo, L"撤销", BtnVariant::Subtle, IconKind::None);
   setTip(kCtrlEditUndo, L"撤销上一步图像清理操作 (Ctrl+Z)");
   addBtn(kCtrlEditReset, L"还原", BtnVariant::Subtle, IconKind::None);
   setTip(kCtrlEditReset, L"清空全部图像清理编辑，恢复原图");
-  addChip(kCtrlEditPdfAll, L"应用全部页", L"将当前吸管/去章/去水印/旋转设置应用到所有待识别 PDF 页");
+  addChip(kCtrlEditPdfAll, L"全部页", L"将当前去章/去水印/旋转设置应用到所有待识别 PDF 页");
 }
 
 void syncControlStates() {
@@ -2905,31 +2913,26 @@ void syncControlStates() {
   // Interactive image cleanup toolbar states
   const bool showEditBar = hasImg && g->editBarOpen;
   const bool hasEdits = g->imageCleanup.isActive();
+  const bool inSmart = showEditBar && g->editTool == AppState::EditTool::SmartBrush;
+  const bool inCrop = showEditBar && g->editTool == AppState::EditTool::Crop;
   setState(kCtrlEditToggle, !g->busy && hasImg, hasImg);
   if (Ctrl* et = findCtrl(kCtrlEditToggle)) {
     et->checked = g->editBarOpen || hasEdits;
     et->label = hasEdits ? L"清理●" : L"清理";
   }
-  setState(kCtrlEditSmart, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditToolPan, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditToolEyedrop, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditToolErase, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditToolProtect, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditToolScope, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditToolCrop, !g->busy && showEditBar, showEditBar);
-  if (Ctrl* c = findCtrl(kCtrlEditToolPan)) c->checked = (g->editTool == AppState::EditTool::Pan);
-  if (Ctrl* c = findCtrl(kCtrlEditToolEyedrop)) c->checked = (g->editTool == AppState::EditTool::Eyedropper);
-  if (Ctrl* c = findCtrl(kCtrlEditToolErase)) c->checked = (g->editTool == AppState::EditTool::EraseBrush);
-  if (Ctrl* c = findCtrl(kCtrlEditToolProtect)) c->checked = (g->editTool == AppState::EditTool::ProtectBrush);
-  if (Ctrl* c = findCtrl(kCtrlEditToolScope)) c->checked = (g->editTool == AppState::EditTool::ScopeBrush);
-  if (Ctrl* c = findCtrl(kCtrlEditToolCrop)) c->checked = (g->editTool == AppState::EditTool::Crop);
-  setState(kCtrlEditAutoRed, !g->busy && showEditBar, showEditBar);
+  setState(kCtrlEditModeSmart, !g->busy && showEditBar, showEditBar);
+  setState(kCtrlEditModeErase, !g->busy && showEditBar, showEditBar);
+  setState(kCtrlEditModeCrop, !g->busy && showEditBar, showEditBar);
+  if (Ctrl* c = findCtrl(kCtrlEditModeSmart)) c->checked = (g->editTool == AppState::EditTool::SmartBrush);
+  if (Ctrl* c = findCtrl(kCtrlEditModeErase)) c->checked = (g->editTool == AppState::EditTool::EraseBrush);
+  if (Ctrl* c = findCtrl(kCtrlEditModeCrop)) c->checked = (g->editTool == AppState::EditTool::Crop);
+  setState(kCtrlEditAutoRed, !g->busy && inSmart, inSmart);
   if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) c->checked = g->imageCleanup.autoRedStamp;
-  setState(kCtrlEditAutoWm, !g->busy && showEditBar, showEditBar);
+  setState(kCtrlEditAutoWm, !g->busy && inSmart, inSmart);
   if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) c->checked = g->imageCleanup.autoWatermark;
-  setState(kCtrlEditRotate, !g->busy && showEditBar, showEditBar);
-  setState(kCtrlEditCompare, !g->busy && showEditBar && hasEdits, showEditBar);
-  if (Ctrl* c = findCtrl(kCtrlEditCompare)) c->checked = (g->editCompareOrig || g->editCompareHolding) && hasEdits;
+  setState(kCtrlEditRotate, !g->busy && inCrop, inCrop);
+  setState(kCtrlEditCropApply, !g->busy && inCrop, inCrop);
+  setState(kCtrlEditCropCancel, !g->busy && inCrop, inCrop);
   setState(kCtrlEditUndo, !g->busy && showEditBar && !g->editUndoStack.empty(), showEditBar);
   setState(kCtrlEditReset,
            !g->busy && showEditBar &&
@@ -3319,80 +3322,101 @@ void layoutUI() {
     editBarH = 68.0f;
     g->layout.previewEditBar = D2D1::RectF(midL + 1.0f, ebTop, midR - 1.0f, ebTop + editBarH);
 
-    // Row 1: Smart clean + Tools + quick toggles
+    // Row 1: 3 Primary Modes (left) + Undo / Reset / PDF All (right) — never overflows.
     const float r1T = ebTop + 6.0f;
     const float r1B = r1T + 25.0f;
-    const bool compact = ebAvailW < 510.0f;
-    const float gap = 4.0f;
+    const bool compact = ebAvailW < 420.0f;
+    const float gap = 5.0f;
     float x = ebL;
-    auto placeBtn = [&](int id, const wchar_t* full, const wchar_t* shortLbl, float wFull,
-                        float wShort) {
-      if (Ctrl* c = findCtrl(id)) {
+    auto placeR1Left = [&](int id, const wchar_t* full, const wchar_t* shortLbl, float wFull,
+                           float wShort) {
+      if (Ctrl* c = findCtrl(id); c && c->visible) {
         c->label = compact ? shortLbl : full;
         const float w = compact ? wShort : wFull;
         c->rect = D2D1::RectF(x, r1T, std::min(ebR, x + w), r1B);
         x += w + gap;
       }
     };
-    placeBtn(kCtrlEditSmart, L"✨智能", L"✨智能", 58.0f, 50.0f);
-    x += 2.0f;
-    placeBtn(kCtrlEditToolEyedrop, L"吸管", L"吸管", 42.0f, 36.0f);
-    placeBtn(kCtrlEditToolErase, L"擦除", L"擦除", 42.0f, 36.0f);
-    placeBtn(kCtrlEditToolProtect, L"保护", L"保护", 42.0f, 36.0f);
-    placeBtn(kCtrlEditToolScope, L"限定", L"限定", 42.0f, 36.0f);
-    placeBtn(kCtrlEditToolCrop, L"裁剪", L"裁剪", 42.0f, 36.0f);
-    placeBtn(kCtrlEditToolPan, L"平移", L"移", 42.0f, 28.0f);
-    x += 2.0f;
-    placeBtn(kCtrlEditAutoRed, L"去红章", L"去红", 52.0f, 38.0f);
-    placeBtn(kCtrlEditAutoWm, L"去水印", L"去印", 52.0f, 38.0f);
-    placeBtn(kCtrlEditRotate, L"90°", L"90°", 34.0f, 30.0f);
+    placeR1Left(kCtrlEditModeSmart, L"智能消除", L"消除", 68.0f, 44.0f);
+    placeR1Left(kCtrlEditModeErase, L"橡皮擦", L"橡皮", 56.0f, 44.0f);
+    placeR1Left(kCtrlEditModeCrop, L"裁剪", L"裁剪", 48.0f, 42.0f);
 
-    // Row 2: Continuous Fluent Slider + sampled color swatches + hold-compare / undo / reset
-    const float r2T = r1B + 6.0f;
-    const float r2B = r2T + 25.0f;
-    float x2 = ebL;
-    const float lblW = compact ? 50.0f : 56.0f;
-    g->layout.previewEditTolLabel = D2D1::RectF(x2, r2T, x2 + lblW, r2B);
-    x2 += lblW + 4.0f;
-    const float sliderW = std::clamp(ebAvailW * 0.24f, 76.0f, 136.0f);
-    g->layout.previewEditSlider = D2D1::RectF(x2, r2T, x2 + sliderW, r2B);
-    x2 += sliderW + 10.0f;
-
-    // Right-align Compare / Undo / Reset (+ PDF Apply All) so swatches/hint use middle space cleanly.
-    float rx2 = ebR;
-    auto placeR2Right = [&](int id, const wchar_t* full, const wchar_t* shortLbl, float wFull,
+    float rx1 = ebR;
+    auto placeR1Right = [&](int id, const wchar_t* full, const wchar_t* shortLbl, float wFull,
                             float wShort) {
       if (Ctrl* c = findCtrl(id); c && c->visible) {
         c->label = compact ? shortLbl : full;
         const float w = compact ? wShort : wFull;
-        c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
-        rx2 -= (w + gap);
+        c->rect = D2D1::RectF(rx1 - w, r1T, rx1, r1B);
+        rx1 -= (w + gap);
       }
     };
     if (g->pdfPageCount > 1) {
-      placeR2Right(kCtrlEditPdfAll, L"全部页", L"全页", 54.0f, 40.0f);
+      placeR1Right(kCtrlEditPdfAll, L"全部页", L"全页", 54.0f, 38.0f);
     }
-    placeR2Right(kCtrlEditReset, L"还原", L"还原", 42.0f, 36.0f);
-    placeR2Right(kCtrlEditUndo, L"撤销", L"撤销", 42.0f, 36.0f);
-    placeR2Right(kCtrlEditCompare, L"按住对比", L"对比", 64.0f, 40.0f);
+    placeR1Right(kCtrlEditReset, L"还原", L"还原", 42.0f, 36.0f);
+    placeR1Right(kCtrlEditUndo, L"撤销", L"撤销", 42.0f, 36.0f);
 
-    const float midAvail = rx2 - x2;
-    if (!g->imageCleanup.colorSamples.empty() && midAvail >= 26.0f) {
-      const float swW = std::min(midAvail, (float)g->imageCleanup.colorSamples.size() * 24.0f + 4.0f);
-      g->layout.previewEditSwatches = D2D1::RectF(x2, r2T, x2 + swW, r2B);
-      g->layout.previewEditHint =
-          (rx2 - (x2 + swW) >= 48.0f) ? D2D1::RectF(x2 + swW + 4.0f, r2T, rx2, r2B)
-                                      : D2D1::RectF(0, 0, 0, 0);
+    // Row 2: Context-aware controls for the active mode only.
+    const float r2T = r1B + 6.0f;
+    const float r2B = r2T + 25.0f;
+    g->layout.previewEditTolLabel = D2D1::RectF(0, 0, 0, 0);
+    g->layout.previewEditSlider = D2D1::RectF(0, 0, 0, 0);
+    g->layout.previewEditHint = D2D1::RectF(0, 0, 0, 0);
+    if (g->editTool == AppState::EditTool::Crop) {
+      float x2 = ebL;
+      if (Ctrl* c = findCtrl(kCtrlEditRotate)) {
+        c->label = compact ? L"90°" : L"旋转 90°";
+        const float w = compact ? 44.0f : 68.0f;
+        c->rect = D2D1::RectF(x2, r2T, x2 + w, r2B);
+        x2 += w + gap;
+      }
+      float rx2 = ebR;
+      if (Ctrl* c = findCtrl(kCtrlEditCropApply)) {
+        c->label = compact ? L"应用" : L"应用裁剪";
+        const float w = compact ? 52.0f : 72.0f;
+        c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
+        rx2 -= (w + gap);
+      }
+      if (Ctrl* c = findCtrl(kCtrlEditCropCancel)) {
+        const float w = 46.0f;
+        c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
+        rx2 -= (w + gap);
+      }
+      if (rx2 - x2 >= 56.0f) {
+        g->layout.previewEditHint = D2D1::RectF(x2 + 4.0f, r2T, rx2, r2B);
+      }
     } else {
-      g->layout.previewEditSwatches = D2D1::RectF(0, 0, 0, 0);
-      g->layout.previewEditHint =
-          (midAvail >= 44.0f) ? D2D1::RectF(x2, r2T, rx2, r2B) : D2D1::RectF(0, 0, 0, 0);
+      float x2 = ebL;
+      const float lblW = 54.0f;
+      g->layout.previewEditTolLabel = D2D1::RectF(x2, r2T, x2 + lblW, r2B);
+      x2 += lblW + 4.0f;
+      const float sliderW = std::clamp(ebAvailW * 0.28f, 76.0f, 132.0f);
+      g->layout.previewEditSlider = D2D1::RectF(x2, r2T, x2 + sliderW, r2B);
+      x2 += sliderW + 10.0f;
+      float rx2 = ebR;
+      if (g->editTool == AppState::EditTool::SmartBrush) {
+        if (Ctrl* c = findCtrl(kCtrlEditAutoWm)) {
+          c->label = compact ? L"去水印" : L"一键去水印";
+          const float w = compact ? 54.0f : 76.0f;
+          c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
+          rx2 -= (w + gap);
+        }
+        if (Ctrl* c = findCtrl(kCtrlEditAutoRed)) {
+          c->label = compact ? L"去红章" : L"一键去红章";
+          const float w = compact ? 54.0f : 76.0f;
+          c->rect = D2D1::RectF(rx2 - w, r2T, rx2, r2B);
+          rx2 -= (w + gap);
+        }
+      }
+      if (rx2 - x2 >= 60.0f) {
+        g->layout.previewEditHint = D2D1::RectF(x2, r2T, rx2, r2B);
+      }
     }
   } else {
     g->layout.previewEditBar = D2D1::RectF(0, 0, 0, 0);
     g->layout.previewEditTolLabel = D2D1::RectF(0, 0, 0, 0);
     g->layout.previewEditSlider = D2D1::RectF(0, 0, 0, 0);
-    g->layout.previewEditSwatches = D2D1::RectF(0, 0, 0, 0);
     g->layout.previewEditHint = D2D1::RectF(0, 0, 0, 0);
   }
   g->layout.previewCanvas =
@@ -4722,10 +4746,29 @@ void storePdfPageInCacheWithBgr(int pageIndex, ID2D1Bitmap* bmp, UINT w, UINT h,
   }
 }
 
+bool previewCropApplied() {
+  return g->imageCleanup.hasValidCrop() &&
+         !(g->editBarOpen && g->editTool == AppState::EditTool::Crop);
+}
+
+D2D1_SIZE_F previewLogicalSize() {
+  if (!g->previewBmp) return D2D1::SizeF(0.0f, 0.0f);
+  float w = (g->imgPixelW > 0) ? (float)g->imgPixelW : g->previewBmp->GetSize().width;
+  float h = (g->imgPixelH > 0) ? (float)g->imgPixelH : g->previewBmp->GetSize().height;
+  if (((g->imageCleanup.rotateQuarter % 4) + 4) % 4 % 2 == 1) std::swap(w, h);
+  if (previewCropApplied()) {
+    w = std::max(1.0f, w * (g->imageCleanup.cropX1 - g->imageCleanup.cropX0));
+    h = std::max(1.0f, h * (g->imageCleanup.cropY1 - g->imageCleanup.cropY0));
+  }
+  return D2D1::SizeF(w, h);
+}
+
 ID2D1Bitmap* activePreviewBitmap() {
-  if (!g->editCompareOrig && !g->editCompareHolding && g->previewEditedBmp &&
-      g->imageCleanup.isActive()) {
+  if (!g->editCompareHolding && g->previewEditedBmp && g->imageCleanup.isActive()) {
     return g->previewEditedBmp;
+  }
+  if (g->editCompareHolding && g->previewOrigWorkBmp && g->imageCleanup.isActive()) {
+    return g->previewOrigWorkBmp;
   }
   return g->previewBmp;
 }
@@ -4770,6 +4813,11 @@ bool ensurePreviewCleanupCache() {
                                         /*maxLongEdge=*/1280, &g->previewCleanupCache);
   if (ok && !wasValid) {
     g->smartHint = tr::autoDetectInterference(g->previewCleanupCache);
+    if (!g->imageCleanup.isActive() && g->smartHint.any() &&
+        g->smartBannerKind == AppState::SmartBannerKind::None) {
+      g->smartBannerKind = AppState::SmartBannerKind::AutoDetected;
+      g->smartBannerText = L"检测到" + g->smartHint.summaryZh;
+    }
   }
   return ok;
 }
@@ -4777,30 +4825,35 @@ bool ensurePreviewCleanupCache() {
 void rebuildEditedPreviewBitmap() {
   if (!g->imageCleanup.isActive() || g->previewRawBgr.empty() || !g->dc) {
     release(g->previewEditedBmp);
+    release(g->previewOrigWorkBmp);
     return;
   }
   if (!ensurePreviewCleanupCache()) return;
+  const bool applyCrop = previewCropApplied();
   const cv::Mat cleaned =
-      tr::applyImageCleanupFast(g->previewCleanupCache, g->imageCleanup, /*applyCrop=*/false);
+      tr::applyImageCleanupFast(g->previewCleanupCache, g->imageCleanup, applyCrop);
   if (!cleaned.empty()) {
     createD2DBitmapFromBgr(cleaned, &g->previewEditedBmp);
+  }
+  // Build matching uncleaned reference bitmap (same rotation & crop) for pixel-aligned split compare.
+  cv::Mat origRef = g->previewCleanupCache.workBgr;
+  if (applyCrop && !origRef.empty()) {
+    const int rw = origRef.cols, rh = origRef.rows;
+    const int x0 = std::clamp((int)std::lround(g->imageCleanup.cropX0 * rw), 0, rw - 1);
+    const int y0 = std::clamp((int)std::lround(g->imageCleanup.cropY0 * rh), 0, rh - 1);
+    const int x1 = std::clamp((int)std::lround(g->imageCleanup.cropX1 * rw), x0 + 1, rw);
+    const int y1 = std::clamp((int)std::lround(g->imageCleanup.cropY1 * rh), y0 + 1, rh);
+    origRef = origRef(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+  }
+  if (!origRef.empty()) {
+    createD2DBitmapFromBgr(origRef, &g->previewOrigWorkBmp);
   }
   clampPreviewPan();
 }
 
 bool isEditBrushTool() {
-  return g->editTool == AppState::EditTool::EraseBrush ||
-         g->editTool == AppState::EditTool::ProtectBrush ||
-         g->editTool == AppState::EditTool::ScopeBrush;
-}
-
-int hitEditSwatch(float x, float y) {
-  const D2D1_RECT_F& sw = g->layout.previewEditSwatches;
-  if (sw.right <= sw.left || g->imageCleanup.colorSamples.empty()) return -1;
-  if (!ptInRect(sw, x, y)) return -1;
-  const int idx = (int)((x - sw.left) / 24.0f);
-  if (idx >= 0 && idx < (int)g->imageCleanup.colorSamples.size()) return idx;
-  return -1;
+  return g->editTool == AppState::EditTool::SmartBrush ||
+         g->editTool == AppState::EditTool::EraseBrush;
 }
 
 void applyEditSliderAtX(float x) {
@@ -4809,17 +4862,7 @@ void applyEditSliderAtX(float x) {
   const float trackL = sr.left + pad;
   const float trackR = std::max(trackL + 1.0f, sr.right - pad);
   const float t = std::clamp((x - trackL) / (trackR - trackL), 0.0f, 1.0f);
-  if (isEditBrushTool()) {
-    g->editBrushRadiusNorm = 0.006f + t * (0.080f - 0.006f);
-  } else {
-    const float nextTol = std::round(10.0f + t * (80.0f - 10.0f));
-    if (std::fabs(nextTol - g->imageCleanup.tolerance) >= 0.5f) {
-      g->imageCleanup.tolerance = nextTol;
-      g->editCompareOrig = false;
-      g->editCompareHolding = false;
-      rebuildEditedPreviewBitmap();
-    }
-  }
+  g->editBrushRadiusNorm = 0.008f + t * (0.072f - 0.008f);
 }
 
 void pushEditUndo() {
@@ -4829,35 +4872,84 @@ void pushEditUndo() {
   }
 }
 
-void runSmartAutoClean() {
+void applySmartBannerToAll() {
+  if (g->smartBannerKind == AppState::SmartBannerKind::None) return;
   if (!ensurePreviewCleanupCache()) return;
-  const tr::SmartCleanupSuggestion sug = tr::autoDetectInterference(g->previewCleanupCache);
-  g->smartHint = sug;
-  if (!sug.any()) {
-    setInfoBar(InfoSeverity::Info,
-               L"未检测到明显红章、蓝章或浅灰水印；可使用「吸管」点击干扰色或拖动「裁剪」框选表格。");
-    return;
-  }
   pushEditUndo();
-  if (sug.foundRedStamp) g->imageCleanup.autoRedStamp = true;
-  if (sug.foundWatermark) g->imageCleanup.autoWatermark = true;
-  if (sug.foundBlueStamp) {
-    bool hasBlue = false;
-    for (const auto& s : g->imageCleanup.colorSamples) {
-      if (s.bestChannel == 0 && s.chroma >= 16.0f) {
-        hasBlue = true;
-        break;
-      }
+  if (g->smartBannerKind == AppState::SmartBannerKind::AutoDetected) {
+    if (g->smartHint.foundRedStamp) g->imageCleanup.autoRedStamp = true;
+    if (g->smartHint.foundWatermark) g->imageCleanup.autoWatermark = true;
+    if (g->smartHint.foundBlueStamp) {
+      g->imageCleanup.colorSamples.push_back(g->smartHint.blueStampSample);
     }
-    if (!hasBlue) g->imageCleanup.colorSamples.push_back(sug.blueStampSample);
+  } else if (g->smartBannerKind == AppState::SmartBannerKind::RedStamp) {
+    g->imageCleanup.autoRedStamp = true;
+  } else if (g->smartBannerKind == AppState::SmartBannerKind::Watermark) {
+    g->imageCleanup.autoWatermark = true;
+  } else if (g->smartBannerKind == AppState::SmartBannerKind::ColorSample) {
+    g->imageCleanup.colorSamples.push_back(g->smartBannerSample);
   }
-  g->editCompareOrig = false;
+  g->smartBannerKind = AppState::SmartBannerKind::None;
+  g->smartBannerText.clear();
   g->editCompareHolding = false;
   rebuildEditedPreviewBitmap();
   syncControlStates();
   layoutUI();
-  setInfoBar(InfoSeverity::Success,
-             L"已智能清理：" + sug.summaryZh + L"（拖动强度滑块可实时微调，按住「按住对比」看原图）");
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void enterCropMode() {
+  g->cropBackupConfig = g->imageCleanup;
+  g->hasCropBackup = true;
+  g->editTool = AppState::EditTool::Crop;
+  g->compareSplitMode = false;
+  g->editCompareHolding = false;
+  g->smartBannerKind = AppState::SmartBannerKind::None;
+  if (!g->imageCleanup.hasValidCrop()) {
+    g->imageCleanup.hasCrop = true;
+    g->imageCleanup.cropX0 = 0.04f;
+    g->imageCleanup.cropY0 = 0.04f;
+    g->imageCleanup.cropX1 = 0.96f;
+    g->imageCleanup.cropY1 = 0.96f;
+  }
+  rebuildEditedPreviewBitmap();
+  g->previewFitMode = true;
+  g->previewPanX = g->previewPanY = 0.0f;
+  syncControlStates();
+  layoutUI();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void applyCropMode() {
+  if (!g->imageCleanup.hasValidCrop()) {
+    g->imageCleanup.hasCrop = false;
+  }
+  if (g->hasCropBackup && g->cropBackupConfig != g->imageCleanup) {
+    g->editUndoStack.push_back(g->cropBackupConfig);
+    if (g->editUndoStack.size() > 30) g->editUndoStack.erase(g->editUndoStack.begin());
+  }
+  g->hasCropBackup = false;
+  g->editTool = AppState::EditTool::SmartBrush;
+  rebuildEditedPreviewBitmap();
+  g->previewFitMode = true;
+  g->previewPanX = g->previewPanY = 0.0f;
+  syncControlStates();
+  layoutUI();
+  InvalidateRect(g->hwnd, nullptr, FALSE);
+}
+
+void cancelCropMode() {
+  if (g->hasCropBackup) {
+    g->imageCleanup = g->cropBackupConfig;
+    g->hasCropBackup = false;
+  }
+  g->editTool = AppState::EditTool::SmartBrush;
+  g->previewCleanupCache.clear();
+  rebuildEditedPreviewBitmap();
+  g->previewFitMode = true;
+  g->previewPanX = g->previewPanY = 0.0f;
+  syncControlStates();
+  layoutUI();
   InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -4866,9 +4958,10 @@ void undoImageEdit() {
   g->imageCleanup = g->editUndoStack.back();
   g->editUndoStack.pop_back();
   if (!g->imageCleanup.isActive()) {
-    g->editCompareOrig = false;
     g->editCompareHolding = false;
+    g->compareSplitMode = false;
   }
+  g->smartBannerKind = AppState::SmartBannerKind::None;
   rebuildEditedPreviewBitmap();
   syncControlStates();
   layoutUI();
@@ -4880,15 +4973,20 @@ void resetImageEdit(bool keepBarOpen) {
   g->editUndoStack.clear();
   g->previewCleanupCache.clear();
   g->smartHint = tr::SmartCleanupSuggestion{};
-  g->editCompareOrig = false;
+  g->smartBannerKind = AppState::SmartBannerKind::None;
+  g->smartBannerText.clear();
+  g->hasCropBackup = false;
   g->editCompareHolding = false;
+  g->compareSplitMode = false;
+  g->compareSplitDragging = false;
+  g->compareSplitX = 0.5f;
   g->editingStroke = false;
+  g->rightRestoringStroke = false;
   g->editingCrop = false;
   g->cropDragMode = AppState::CropDragMode::None;
   g->editSliderDragging = false;
-  g->editHotSwatch = -1;
-  g->hoverSampleValid = false;
   release(g->previewEditedBmp);
+  release(g->previewOrigWorkBmp);
   if (!keepBarOpen) {
     g->editBarOpen = false;
     g->editTool = AppState::EditTool::Pan;
@@ -4913,6 +5011,7 @@ bool applyCachedPdfPage(int pageIndex) {
         rebuildEditedPreviewBitmap();
       } else {
         release(g->previewEditedBmp);
+        release(g->previewOrigWorkBmp);
       }
       clampPreviewPan();
       return true;
@@ -5016,6 +5115,7 @@ bool loadPreviewBitmap(const std::wstring& path, std::wstring* err) {
   g->pdfDoc.reset();
   release(g->previewBmp);
   release(g->previewEditedBmp);
+  release(g->previewOrigWorkBmp);
   g->previewRawBgr.release();
   resetImageEdit(/*keepBarOpen=*/false);
   g->imgPixelW = g->imgPixelH = 0;
@@ -6023,15 +6123,20 @@ D2D1_RECT_F previewStageRect(const D2D1_RECT_F& canvas) {
 }
 
 float computePreviewFitScale(const D2D1_RECT_F& canvas) {
-  ID2D1Bitmap* activeBmp = activePreviewBitmap();
-  if (!activeBmp) return 1.0f;
-  D2D1_SIZE_F bmp = activeBmp->GetSize();
-  if (bmp.width <= 0.0f || bmp.height <= 0.0f) return 1.0f;
+  D2D1_SIZE_F sz = previewLogicalSize();
+  if (sz.width <= 0.0f || sz.height <= 0.0f) return 1.0f;
   const D2D1_RECT_F stage = previewStageRect(canvas);
-  const float pad = 12.0f;
+  const float pad = 14.0f;
   float availW = std::max(1.0f, (stage.right - stage.left) - 2.0f * pad);
   float availH = std::max(1.0f, (stage.bottom - stage.top) - 2.0f * pad);
-  return std::min(availW / bmp.width, availH / bmp.height);
+  float rawFit = std::min(availW / sz.width, availH / sz.height);
+  // Optimal initial display: fit large images completely; for small screenshots, avoid blurry
+  // over-enlargement by keeping crisp 100% when already filling >=55% of either axis, or <=1.35x.
+  if (rawFit > 1.0f) {
+    if (sz.width >= availW * 0.55f || sz.height >= availH * 0.55f) return 1.0f;
+    return std::min(rawFit, 1.35f);
+  }
+  return rawFit;
 }
 
 float currentPreviewScale(const D2D1_RECT_F& canvas) {
@@ -6039,14 +6144,13 @@ float currentPreviewScale(const D2D1_RECT_F& canvas) {
 }
 
 D2D1_RECT_F previewImageDestRect() {
-  ID2D1Bitmap* activeBmp = activePreviewBitmap();
-  if (!activeBmp) return D2D1::RectF(0, 0, 0, 0);
+  D2D1_SIZE_F sz = previewLogicalSize();
+  if (sz.width <= 0.0f || sz.height <= 0.0f) return D2D1::RectF(0, 0, 0, 0);
   const D2D1_RECT_F& canvas = g->layout.previewCanvas;
   const D2D1_RECT_F stage = previewStageRect(canvas);
   const float scale = currentPreviewScale(canvas);
-  const D2D1_SIZE_F bmp = activeBmp->GetSize();
-  const float dw = bmp.width * scale;
-  const float dh = bmp.height * scale;
+  const float dw = sz.width * scale;
+  const float dh = sz.height * scale;
   const float cx = (stage.left + stage.right) * 0.5f + g->previewPanX;
   const float cy = (stage.top + stage.bottom) * 0.5f + g->previewPanY;
   return D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
@@ -6060,8 +6164,14 @@ bool dipToPreviewNorm(D2D1_POINT_2F dp, float* nx, float* ny, bool clampToImage 
   const float rx = (dp.x - dst.left) / dw;
   const float ry = (dp.y - dst.top) / dh;
   if (!clampToImage && (rx < 0.0f || rx > 1.0f || ry < 0.0f || ry > 1.0f)) return false;
-  if (nx) *nx = std::clamp(rx, 0.0f, 1.0f);
-  if (ny) *ny = std::clamp(ry, 0.0f, 1.0f);
+  float ux = std::clamp(rx, 0.0f, 1.0f);
+  float uy = std::clamp(ry, 0.0f, 1.0f);
+  if (previewCropApplied()) {
+    ux = g->imageCleanup.cropX0 + ux * (g->imageCleanup.cropX1 - g->imageCleanup.cropX0);
+    uy = g->imageCleanup.cropY0 + uy * (g->imageCleanup.cropY1 - g->imageCleanup.cropY0);
+  }
+  if (nx) *nx = ux;
+  if (ny) *ny = uy;
   return true;
 }
 
@@ -6093,8 +6203,8 @@ AppState::CropDragMode hitCropHandle(D2D1_POINT_2F dp) {
 }
 
 void clampPreviewPan() {
-  ID2D1Bitmap* activeBmp = activePreviewBitmap();
-  if (!activeBmp) {
+  D2D1_SIZE_F sz = previewLogicalSize();
+  if (sz.width <= 0.0f || sz.height <= 0.0f) {
     g->previewPanX = g->previewPanY = 0.0f;
     return;
   }
@@ -6102,10 +6212,9 @@ void clampPreviewPan() {
   const D2D1_RECT_F stage = previewStageRect(canvas);
   float stageW = std::max(1.0f, stage.right - stage.left);
   float stageH = std::max(1.0f, stage.bottom - stage.top);
-  D2D1_SIZE_F bmp = activeBmp->GetSize();
   float scale = currentPreviewScale(canvas);
-  float dw = bmp.width * scale;
-  float dh = bmp.height * scale;
+  float dw = sz.width * scale;
+  float dh = sz.height * scale;
   if (dw <= stageW) {
     g->previewPanX = 0.0f;
   } else {
@@ -6222,24 +6331,19 @@ void paintPreviewCard() {
     setBrush(g->theme.cardFillSecondary);
     g->dc->FillRectangle(eb, g->brush);
     if (g->layout.previewEditTolLabel.right > g->layout.previewEditTolLabel.left) {
-      const bool isBrush = isEditBrushTool();
       const std::wstring lbl =
-          isBrush ? (L"笔刷 " + std::to_wstring((int)std::lround(g->editBrushRadiusNorm * 1000.0f)))
-                  : (L"强度 " + std::to_wstring((int)std::lround(g->imageCleanup.tolerance)));
+          L"笔刷 " + std::to_wstring((int)std::lround(g->editBrushRadiusNorm * 1000.0f));
       drawText(lbl, g->fmtCaption, g->layout.previewEditTolLabel, g->theme.textSecondary);
     }
-    // Continuous Fluent Slider for tolerance or brush radius.
+    // Continuous Fluent Slider for brush radius.
     if (g->layout.previewEditSlider.right > g->layout.previewEditSlider.left) {
       const D2D1_RECT_F& sr = g->layout.previewEditSlider;
       const float cy = (sr.top + sr.bottom) * 0.5f;
       const float pad = 7.0f;
       const float trackL = sr.left + pad;
       const float trackR = std::max(trackL + 1.0f, sr.right - pad);
-      const float frac = isEditBrushTool()
-                             ? std::clamp((g->editBrushRadiusNorm - 0.006f) / (0.080f - 0.006f),
-                                          0.0f, 1.0f)
-                             : std::clamp((g->imageCleanup.tolerance - 10.0f) / (80.0f - 10.0f),
-                                          0.0f, 1.0f);
+      const float frac =
+          std::clamp((g->editBrushRadiusNorm - 0.008f) / (0.072f - 0.008f), 0.0f, 1.0f);
       const float thumbX = trackL + frac * (trackR - trackL);
       fillRound(D2D1::RectF(trackL, cy - 2.0f, trackR, cy + 2.0f), 2.0f,
                 g->dark ? rgba(255, 255, 255, 0.16f) : rgba(0, 0, 0, 0.14f));
@@ -6254,55 +6358,11 @@ void paintPreviewCard() {
                         g->editSliderDragging ? 3.2f : 2.6f),
           g->brush);
     }
-    // Clickable sampled color swatches (click any swatch to remove that specific color).
-    if (g->layout.previewEditSwatches.right > g->layout.previewEditSwatches.left &&
-        !g->imageCleanup.colorSamples.empty()) {
-      const D2D1_RECT_F& sw = g->layout.previewEditSwatches;
-      const float cy = (sw.top + sw.bottom) * 0.5f;
-      for (size_t i = 0; i < g->imageCleanup.colorSamples.size(); ++i) {
-        const float cx = sw.left + 11.0f + (float)i * 24.0f;
-        if (cx + 10.0f > sw.right) break;
-        const auto& sp = g->imageCleanup.colorSamples[i];
-        const bool hot = ((int)i == g->editHotSwatch);
-        setBrush(rgba(sp.r, sp.g, sp.b, 1.0f));
-        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 8.0f, 8.0f), g->brush);
-        setBrush(hot ? rgba(220, 48, 48, 0.95f)
-                     : (g->dark ? rgba(255, 255, 255, 0.35f) : rgba(0, 0, 0, 0.25f)));
-        g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 8.0f, 8.0f), g->brush,
-                           hot ? 1.8f : 1.1f);
-        if (hot) {
-          setBrush(rgba(220, 48, 48, 0.85f));
-          g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 7.5f, 7.5f), g->brush);
-          drawText(L"×", g->fmtMicro, D2D1::RectF(cx - 6.0f, cy - 7.0f, cx + 6.0f, cy + 7.0f),
-                   rgba(255, 255, 255, 1.0f));
-        }
-      }
-    }
     if (g->layout.previewEditHint.right > g->layout.previewEditHint.left) {
       std::wstring hint;
-      if (g->editHotSwatch >= 0) {
-        hint = L"点击移除该取样色";
-      } else if (!g->imageCleanup.isActive() && g->smartHint.any()) {
-        hint = L"检测到" + g->smartHint.summaryZh + L"，点✨智能一键清理";
-      } else {
-        if (g->imageCleanup.hasScopeStrokes()) hint += L"限定区";
-        if (g->imageCleanup.hasProtectStrokes()) {
-          if (!hint.empty()) hint += L"·";
-          hint += L"保护区";
-        }
-        if (g->imageCleanup.hasValidCrop()) {
-          if (!hint.empty()) hint += L"·";
-          hint += L"已裁剪";
-        }
-      }
-      if (hint.empty()) {
-        if (g->editTool == AppState::EditTool::Eyedropper) hint = L"点水印取色 · 空格平移";
-        else if (g->editTool == AppState::EditTool::EraseBrush) hint = L"拖拽擦除 · Shift+滚轮调粗";
-        else if (g->editTool == AppState::EditTool::ProtectBrush) hint = L"涂抹恢复原图";
-        else if (g->editTool == AppState::EditTool::ScopeBrush) hint = L"圈出局部去色区";
-        else if (g->editTool == AppState::EditTool::Crop) hint = L"拖拽框选或微调边角";
-        else hint = L"点✨智能或吸管";
-      }
+      if (g->editTool == AppState::EditTool::SmartBrush) hint = L"左键涂抹消除 · 右键恢复";
+      else if (g->editTool == AppState::EditTool::EraseBrush) hint = L"左键擦除 · 右键恢复原图";
+      else if (g->editTool == AppState::EditTool::Crop) hint = L"拖拽边角调整 · Enter 应用";
       drawText(hint, g->fmtCaption, g->layout.previewEditHint, g->theme.textTertiary);
     }
     setBrush(g->theme.divider);
@@ -6340,79 +6400,114 @@ void paintPreviewCard() {
     D2D1_INTERPOLATION_MODE interp = (effectiveScale >= 4.0f)
                                          ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
                                          : D2D1_INTERPOLATION_MODE_LINEAR;
-    g->dc->DrawBitmap(activeBmp, dst, 1.0f, interp, nullptr, nullptr);
+    const bool showSplit = g->compareSplitMode && !g->editCompareHolding &&
+                           g->editTool != AppState::EditTool::Crop &&
+                           g->imageCleanup.isActive() && g->previewEditedBmp &&
+                           g->previewOrigWorkBmp;
+    if (showSplit) {
+      const float splitX = dst.left + std::clamp(g->compareSplitX, 0.05f, 0.95f) * dw;
+      // Left half: original uncleaned reference
+      g->dc->PushAxisAlignedClip(D2D1::RectF(dst.left, dst.top, splitX, dst.bottom),
+                                 D2D1_ANTIALIAS_MODE_ALIASED);
+      g->dc->DrawBitmap(g->previewOrigWorkBmp, dst, 1.0f, interp, nullptr, nullptr);
+      g->dc->PopAxisAlignedClip();
+      // Right half: cleaned result
+      g->dc->PushAxisAlignedClip(D2D1::RectF(splitX, dst.top, dst.right, dst.bottom),
+                                 D2D1_ANTIALIAS_MODE_ALIASED);
+      g->dc->DrawBitmap(g->previewEditedBmp, dst, 1.0f, interp, nullptr, nullptr);
+      g->dc->PopAxisAlignedClip();
+      // Vertical divider + draggable circular handle + subtle labels
+      setBrush(rgba(255, 255, 255, 0.92f));
+      g->dc->DrawLine(D2D1::Point2F(splitX, dst.top), D2D1::Point2F(splitX, dst.bottom), g->brush,
+                      2.0f);
+      const float hy = (dst.top + dst.bottom) * 0.5f;
+      setBrush(g->theme.accent);
+      g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy), 13.0f, 13.0f), g->brush);
+      setBrush(rgba(255, 255, 255, 0.95f));
+      g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(splitX, hy), 13.0f, 13.0f), g->brush, 1.6f);
+      drawText(L"◂▸", g->fmtMicro, D2D1::RectF(splitX - 11.0f, hy - 8.0f, splitX + 11.0f, hy + 8.0f),
+               rgba(255, 255, 255, 1.0f));
+      if (splitX - dst.left >= 52.0f) {
+        D2D1_RECT_F lb = D2D1::RectF(dst.left + 8.0f, dst.top + 8.0f, dst.left + 48.0f, dst.top + 28.0f);
+        fillRound(lb, 10.0f, rgba(0, 0, 0, 0.52f));
+        drawText(L"原图", g->fmtMicro, lb, rgba(255, 255, 255, 0.95f));
+      }
+      if (dst.right - splitX >= 60.0f) {
+        D2D1_RECT_F rb = D2D1::RectF(dst.right - 56.0f, dst.top + 8.0f, dst.right - 8.0f, dst.top + 28.0f);
+        fillRound(rb, 10.0f, rgba(0, 0, 0, 0.52f));
+        drawText(L"清理后", g->fmtMicro, rb, rgba(255, 255, 255, 0.95f));
+      }
+    } else {
+      g->dc->DrawBitmap(activeBmp, dst, 1.0f, interp, nullptr, nullptr);
+    }
 
     setBrush(g->dark ? rgba(255, 255, 255, 0.12f) : rgba(0, 0, 0, 0.10f));
     g->dc->DrawRectangle(D2D1::RectF(dst.left - 0.5f, dst.top - 0.5f, dst.right + 0.5f, dst.bottom + 0.5f),
                          g->brush, 1.0f);
 
-    // Interactive cleanup overlays (scope strokes, eyedropper markers, live erase preview, ROI crop).
-    const bool showOverlays =
-        (g->editBarOpen || g->imageCleanup.hasValidCrop()) && !g->editCompareOrig &&
-        !g->editCompareHolding;
+    // Interactive cleanup overlays (live in-progress stroke, crop box, brush cursor ring).
+    const bool showOverlays = g->editBarOpen && !g->editCompareHolding;
     if (showOverlays && dw > 4.0f && dh > 4.0f) {
       const float minDimDip = std::min(dw, dh);
-      // 1) Scope-limit strokes (translucent accent tint) and active in-progress erase stroke.
-      for (size_t si = 0; si < g->imageCleanup.strokes.size(); ++si) {
-        const auto& st = g->imageCleanup.strokes[si];
-        if (st.pts.empty()) continue;
-        const bool isActiveErase = st.kind == tr::CleanupStrokeKind::Erase && g->editingStroke &&
-                                   si + 1 == g->imageCleanup.strokes.size();
-        if (st.kind == tr::CleanupStrokeKind::Erase && !isActiveErase) continue;
-        if (st.kind != tr::CleanupStrokeKind::Erase && !g->editBarOpen) continue;
-        const float rad = std::max(2.0f, st.radiusNorm * minDimDip);
-        D2D1_COLOR_F stCol = rgba(255, 255, 255, 0.65f);
-        if (st.kind == tr::CleanupStrokeKind::Scope) stCol = rgba(0, 120, 215, 0.22f);
-        else if (st.kind == tr::CleanupStrokeKind::Protect) stCol = rgba(28, 175, 90, 0.22f);
-        setBrush(stCol);
-        if (st.pts.size() == 1) {
-          const float px = dst.left + st.pts[0].x * dw;
-          const float py = dst.top + st.pts[0].y * dh;
-          g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), rad, rad), g->brush);
-        } else {
-          for (size_t k = 1; k < st.pts.size(); ++k) {
-            const D2D1_POINT_2F p0 =
-                D2D1::Point2F(dst.left + st.pts[k - 1].x * dw, dst.top + st.pts[k - 1].y * dh);
-            const D2D1_POINT_2F p1 =
-                D2D1::Point2F(dst.left + st.pts[k].x * dw, dst.top + st.pts[k].y * dh);
-            g->dc->DrawLine(p0, p1, g->brush, rad * 2.0f, g->roundStroke);
+      auto normToDip = [&](float nx, float ny) -> D2D1_POINT_2F {
+        float rx = nx, ry = ny;
+        if (previewCropApplied()) {
+          const float cw = std::max(1e-4f, g->imageCleanup.cropX1 - g->imageCleanup.cropX0);
+          const float ch = std::max(1e-4f, g->imageCleanup.cropY1 - g->imageCleanup.cropY0);
+          rx = (nx - g->imageCleanup.cropX0) / cw;
+          ry = (ny - g->imageCleanup.cropY0) / ch;
+        }
+        return D2D1::Point2F(dst.left + rx * dw, dst.top + ry * dh);
+      };
+      // 1) Active in-progress brush stroke feedback (smooth translucent glow while painting).
+      if (g->editingStroke && !g->imageCleanup.strokes.empty()) {
+        const auto& st = g->imageCleanup.strokes.back();
+        if (!st.pts.empty()) {
+          const float rad = std::max(3.0f, st.radiusNorm * minDimDip);
+          D2D1_COLOR_F stCol = rgba(0, 120, 215, 0.36f);  // SmartBrush: cool blue magic highlight
+          if (st.kind == tr::CleanupStrokeKind::Erase) stCol = rgba(255, 255, 255, 0.72f);
+          else if (st.kind == tr::CleanupStrokeKind::Protect) stCol = rgba(28, 175, 90, 0.38f);
+          setBrush(stCol);
+          if (st.pts.size() == 1) {
+            g->dc->FillEllipse(D2D1::Ellipse(normToDip(st.pts[0].x, st.pts[0].y), rad, rad),
+                               g->brush);
+          } else {
+            for (size_t k = 1; k < st.pts.size(); ++k) {
+              g->dc->DrawLine(normToDip(st.pts[k - 1].x, st.pts[k - 1].y),
+                              normToDip(st.pts[k].x, st.pts[k].y), g->brush, rad * 2.0f,
+                              g->roundStroke);
+            }
           }
         }
       }
 
-      // 2) Eyedropper color sample markers (double ring with sampled color).
-      if (g->editBarOpen) {
-        for (const auto& sp : g->imageCleanup.colorSamples) {
-          if (sp.normX < 0.0f || sp.normY < 0.0f) continue;
-          const float mx = dst.left + sp.normX * dw;
-          const float my = dst.top + sp.normY * dh;
-          setBrush(rgba(255, 255, 255, 0.92f));
-          g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mx, my), 6.5f, 6.5f), g->brush);
-          setBrush(rgba(sp.r, sp.g, sp.b, 1.0f));
-          g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mx, my), 4.5f, 4.5f), g->brush);
-          setBrush(rgba(20, 20, 20, 0.78f));
-          g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(mx, my), 6.5f, 6.5f), g->brush, 1.2f);
-        }
-      }
-
-      // 3) ROI crop dim mask + accent border + corner handles.
-      if (g->imageCleanup.hasCrop &&
-          (g->editingCrop || g->imageCleanup.hasValidCrop())) {
+      // 2) Crop mode overlay: dark scrim + rule-of-thirds grid + 8 crisp corner/edge handles.
+      if (g->editTool == AppState::EditTool::Crop && g->imageCleanup.hasCrop) {
         const float cx0 = dst.left + std::clamp(g->imageCleanup.cropX0, 0.0f, 1.0f) * dw;
         const float cy0 = dst.top + std::clamp(g->imageCleanup.cropY0, 0.0f, 1.0f) * dh;
         const float cx1 = dst.left + std::clamp(g->imageCleanup.cropX1, 0.0f, 1.0f) * dw;
         const float cy1 = dst.top + std::clamp(g->imageCleanup.cropY1, 0.0f, 1.0f) * dh;
         const D2D1_RECT_F cropR = D2D1::RectF(cx0, cy0, cx1, cy1);
-        setBrush(rgba(0, 0, 0, 0.42f));
+        setBrush(rgba(0, 0, 0, 0.50f));
         g->dc->FillRectangle(D2D1::RectF(dst.left, dst.top, dst.right, cy0), g->brush);
         g->dc->FillRectangle(D2D1::RectF(dst.left, cy1, dst.right, dst.bottom), g->brush);
         g->dc->FillRectangle(D2D1::RectF(dst.left, cy0, cx0, cy1), g->brush);
         g->dc->FillRectangle(D2D1::RectF(cx1, cy0, dst.right, cy1), g->brush);
-        setBrush(g->theme.accent);
-        g->dc->DrawRectangle(cropR, g->brush, 1.8f);
-        const float arm = std::min(12.0f, std::min(cx1 - cx0, cy1 - cy0) * 0.25f);
+        // Rule-of-thirds subtle guides
+        const float cw = cx1 - cx0, ch = cy1 - cy0;
+        if (cw > 36.0f && ch > 36.0f) {
+          setBrush(rgba(255, 255, 255, 0.35f));
+          g->dc->DrawLine(D2D1::Point2F(cx0 + cw / 3.0f, cy0), D2D1::Point2F(cx0 + cw / 3.0f, cy1), g->brush, 0.8f);
+          g->dc->DrawLine(D2D1::Point2F(cx0 + cw * 2.0f / 3.0f, cy0), D2D1::Point2F(cx0 + cw * 2.0f / 3.0f, cy1), g->brush, 0.8f);
+          g->dc->DrawLine(D2D1::Point2F(cx0, cy0 + ch / 3.0f), D2D1::Point2F(cx1, cy0 + ch / 3.0f), g->brush, 0.8f);
+          g->dc->DrawLine(D2D1::Point2F(cx0, cy0 + ch * 2.0f / 3.0f), D2D1::Point2F(cx1, cy0 + ch * 2.0f / 3.0f), g->brush, 0.8f);
+        }
+        setBrush(rgba(255, 255, 255, 0.92f));
+        g->dc->DrawRectangle(cropR, g->brush, 1.5f);
+        const float arm = std::min(16.0f, std::min(cw, ch) * 0.25f);
         if (arm >= 4.0f) {
           const float w3 = 3.0f;
+          setBrush(rgba(255, 255, 255, 1.0f));
           g->dc->DrawLine(D2D1::Point2F(cx0, cy0), D2D1::Point2F(cx0 + arm, cy0), g->brush, w3);
           g->dc->DrawLine(D2D1::Point2F(cx0, cy0), D2D1::Point2F(cx0, cy0 + arm), g->brush, w3);
           g->dc->DrawLine(D2D1::Point2F(cx1, cy0), D2D1::Point2F(cx1 - arm, cy0), g->brush, w3);
@@ -6421,34 +6516,102 @@ void paintPreviewCard() {
           g->dc->DrawLine(D2D1::Point2F(cx0, cy1), D2D1::Point2F(cx0, cy1 - arm), g->brush, w3);
           g->dc->DrawLine(D2D1::Point2F(cx1, cy1), D2D1::Point2F(cx1 - arm, cy1), g->brush, w3);
           g->dc->DrawLine(D2D1::Point2F(cx1, cy1), D2D1::Point2F(cx1, cy1 - arm), g->brush, w3);
+          // 4 edge midpoint pills
+          const float mx = (cx0 + cx1) * 0.5f, my = (cy0 + cy1) * 0.5f;
+          const float eb = std::min(10.0f, arm * 0.7f);
+          g->dc->DrawLine(D2D1::Point2F(mx - eb, cy0), D2D1::Point2F(mx + eb, cy0), g->brush, w3);
+          g->dc->DrawLine(D2D1::Point2F(mx - eb, cy1), D2D1::Point2F(mx + eb, cy1), g->brush, w3);
+          g->dc->DrawLine(D2D1::Point2F(cx0, my - eb), D2D1::Point2F(cx0, my + eb), g->brush, w3);
+          g->dc->DrawLine(D2D1::Point2F(cx1, my - eb), D2D1::Point2F(cx1, my + eb), g->brush, w3);
         }
       }
 
-      // 4) Live brush cursor ring or eyedropper color-loupe preview while hovering over image.
-      if (g->editBarOpen && g->previewHoverInImg && !g->spacePanActive && isEditBrushTool()) {
+      // 3) Live brush cursor ring (blue = SmartBrush, red/white = Eraser, green = Right-drag restore).
+      if (g->previewHoverInImg && !g->spacePanActive && isEditBrushTool()) {
         const float rad = std::max(3.0f, g->editBrushRadiusNorm * minDimDip);
-        D2D1_COLOR_F ringCol = rgba(240, 80, 60, 0.90f);
-        if (g->editTool == AppState::EditTool::ScopeBrush) ringCol = g->theme.accent;
-        else if (g->editTool == AppState::EditTool::ProtectBrush) ringCol = rgba(28, 175, 90, 0.92f);
+        D2D1_COLOR_F ringCol =
+            g->rightRestoringStroke
+                ? rgba(28, 175, 90, 0.95f)
+                : (g->editTool == AppState::EditTool::SmartBrush ? g->theme.accent
+                                                                 : rgba(235, 78, 60, 0.92f));
+        setBrush(rgba(255, 255, 255, 0.85f));
+        g->dc->DrawEllipse(D2D1::Ellipse(g->previewHoverDip, rad + 1.0f, rad + 1.0f), g->brush, 1.2f);
         setBrush(ringCol);
-        g->dc->DrawEllipse(D2D1::Ellipse(g->previewHoverDip, rad, rad), g->brush, 1.5f);
-      } else if (g->editBarOpen && g->previewHoverInImg && !g->spacePanActive &&
-                 g->editTool == AppState::EditTool::Eyedropper && g->hoverSampleValid) {
-        const float lx = g->previewHoverDip.x + 18.0f;
-        const float ly = g->previewHoverDip.y - 18.0f;
-        setBrush(rgba(255, 255, 255, 0.95f));
-        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(lx, ly), 12.0f, 12.0f), g->brush);
-        setBrush(rgba(g->hoverSample.r, g->hoverSample.g, g->hoverSample.b, 1.0f));
-        g->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(lx, ly), 9.5f, 9.5f), g->brush);
-        setBrush(rgba(20, 20, 20, 0.72f));
-        g->dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(lx, ly), 12.0f, 12.0f), g->brush, 1.3f);
+        g->dc->DrawEllipse(D2D1::Ellipse(g->previewHoverDip, rad, rad), g->brush, 1.6f);
       }
     }
 
-    if ((g->editCompareOrig || g->editCompareHolding) && g->imageCleanup.isActive()) {
-      const std::wstring cmpTxt =
-          g->editCompareHolding ? L"正在对比原图（松开鼠标返回清理效果）"
-                                : L"原图对比中（按住「按住对比」或按 \\ 键随时切换）";
+    // Floating top-right Split Compare toggle pill (only when edits exist & not in Crop mode).
+    g->layout.previewComparePill = D2D1::RectF(0, 0, 0, 0);
+    if (g->imageCleanup.isActive() && g->editTool != AppState::EditTool::Crop &&
+        (canvas.right - canvas.left) >= 180.0f) {
+      const std::wstring cmpLbl = g->compareSplitMode ? L"退出对比" : L"对比原图";
+      const float pw = textWidth(cmpLbl, g->fmtCaption) + 20.0f;
+      const float ph = 26.0f;
+      g->layout.previewComparePill =
+          D2D1::RectF(canvas.right - pw - 10.0f, canvas.top + 10.0f, canvas.right - 10.0f,
+                      canvas.top + 10.0f + ph);
+      const bool active = g->compareSplitMode || g->editCompareHolding;
+      fillRound(g->layout.previewComparePill, ph * 0.5f,
+                active ? g->theme.accent
+                       : (g->comparePillHot
+                              ? (g->dark ? rgba(48, 48, 54, 0.95f) : rgba(242, 245, 250, 0.96f))
+                              : (g->dark ? rgba(30, 30, 34, 0.88f) : rgba(255, 255, 255, 0.92f))));
+      strokeRound(g->layout.previewComparePill, ph * 0.5f, 1.0f,
+                  active ? g->theme.accent : g->theme.cardStroke);
+      drawText(cmpLbl, g->fmtCaptionWrapCenter, g->layout.previewComparePill,
+               active ? rgba(255, 255, 255, 1.0f) : g->theme.textPrimary);
+    }
+
+    // Floating contextual Smart Action Banner (e.g. "已消除局部红章  [应用到全图]  [×]")
+    g->layout.previewSmartBanner = D2D1::RectF(0, 0, 0, 0);
+    g->layout.previewSmartApplyBtn = D2D1::RectF(0, 0, 0, 0);
+    g->layout.previewSmartCloseBtn = D2D1::RectF(0, 0, 0, 0);
+    if (g->editBarOpen && g->editTool == AppState::EditTool::SmartBrush &&
+        g->smartBannerKind != AppState::SmartBannerKind::None && !g->smartBannerText.empty()) {
+      const std::wstring actionLbl =
+          (g->smartBannerKind == AppState::SmartBannerKind::AutoDetected) ? L"一键清理" : L"应用到全图";
+      const float txtW = textWidth(g->smartBannerText, g->fmtCaption);
+      const float actW = textWidth(actionLbl, g->fmtCaption) + 18.0f;
+      const float clsW = 22.0f;
+      const float totalW = std::min(canvas.right - canvas.left - 24.0f, txtW + actW + clsW + 32.0f);
+      const float ph = 32.0f;
+      const float pcx = (canvas.left + canvas.right) * 0.5f;
+      const float topRef = (g->layout.previewPageDock.top > canvas.top + 40.0f)
+                               ? g->layout.previewPageDock.top
+                               : ((g->layout.previewZoomDock.top > canvas.top + 40.0f)
+                                      ? g->layout.previewZoomDock.top
+                                      : (canvas.bottom - 12.0f));
+      const float by = std::max(canvas.top + 44.0f, topRef - ph - 10.0f);
+      const D2D1_RECT_F ban = D2D1::RectF(pcx - totalW * 0.5f, by, pcx + totalW * 0.5f, by + ph);
+      g->layout.previewSmartBanner = ban;
+      fillRound(D2D1::RectF(ban.left - 1.0f, ban.top + 2.0f, ban.right + 1.0f, ban.bottom + 5.0f),
+                ph * 0.5f, rgba(0, 0, 0, g->dark ? 0.36f : 0.12f));
+      fillRound(ban, ph * 0.5f, g->dark ? rgba(32, 33, 38, 0.94f) : rgba(255, 255, 255, 0.96f));
+      strokeRound(ban, ph * 0.5f, 1.0f, g->theme.cardStroke);
+      g->layout.previewSmartCloseBtn =
+          D2D1::RectF(ban.right - clsW - 5.0f, ban.top + 5.0f, ban.right - 5.0f, ban.bottom - 5.0f);
+      g->layout.previewSmartApplyBtn =
+          D2D1::RectF(g->layout.previewSmartCloseBtn.left - actW - 4.0f, ban.top + 4.0f,
+                      g->layout.previewSmartCloseBtn.left - 4.0f, ban.bottom - 4.0f);
+      drawText(g->smartBannerText, g->fmtCaption,
+               D2D1::RectF(ban.left + 12.0f, ban.top, g->layout.previewSmartApplyBtn.left - 6.0f,
+                           ban.bottom),
+               g->theme.textPrimary);
+      fillRound(g->layout.previewSmartApplyBtn, 12.0f,
+                g->smartBannerApplyHot ? g->theme.accentHover : g->theme.accent);
+      drawText(actionLbl, g->fmtCaptionWrapCenter, g->layout.previewSmartApplyBtn,
+               rgba(255, 255, 255, 1.0f));
+      if (g->smartBannerCloseHot) {
+        fillRound(g->layout.previewSmartCloseBtn, 11.0f,
+                  g->dark ? rgba(255, 255, 255, 0.12f) : rgba(0, 0, 0, 0.08f));
+      }
+      drawText(L"×", g->fmtCaptionWrapCenter, g->layout.previewSmartCloseBtn,
+               g->theme.textSecondary);
+    }
+
+    if (g->editCompareHolding && g->imageCleanup.isActive()) {
+      const std::wstring cmpTxt = L"原图（松开 \\ 回到清理效果）";
       const float pw = textWidth(cmpTxt, g->fmtCaption) + 22.0f;
       const float ph = 26.0f;
       const float pcx = (canvas.left + canvas.right) * 0.5f;
@@ -10554,19 +10717,23 @@ void onCommand(int id) {
       break;
     case kCtrlEditToggle:
       if (!g->busy && g->previewBmp) {
+        if (g->editBarOpen && g->editTool == AppState::EditTool::Crop) {
+          applyCropMode();
+        }
         g->editBarOpen = !g->editBarOpen;
         if (!g->editBarOpen) {
           g->editTool = AppState::EditTool::Pan;
           g->editingStroke = false;
+          g->rightRestoringStroke = false;
           g->editingCrop = false;
           g->editSliderDragging = false;
           g->editCompareHolding = false;
-          g->hoverSampleValid = false;
+          g->compareSplitDragging = false;
           g->previewHoverInImg = false;
         } else {
           ensurePreviewCleanupCache();
-          if (g->editTool == AppState::EditTool::Pan && !g->imageCleanup.isActive()) {
-            g->editTool = AppState::EditTool::Eyedropper;
+          if (g->editTool == AppState::EditTool::Pan) {
+            g->editTool = AppState::EditTool::SmartBrush;
           }
         }
         syncControlStates();
@@ -10574,48 +10741,36 @@ void onCommand(int id) {
         InvalidateRect(g->hwnd, nullptr, FALSE);
       }
       break;
-    case kCtrlEditSmart:
-      if (!g->busy && g->previewBmp) runSmartAutoClean();
-      break;
-    case kCtrlEditToolPan:
-      g->editTool = AppState::EditTool::Pan;
+    case kCtrlEditModeSmart:
+      if (g->editTool == AppState::EditTool::Crop) applyCropMode();
+      g->editTool = AppState::EditTool::SmartBrush;
+      g->editCompareHolding = false;
       syncControlStates();
+      layoutUI();
       InvalidateRect(g->hwnd, nullptr, FALSE);
       break;
-    case kCtrlEditToolEyedrop:
-      g->editTool = AppState::EditTool::Eyedropper;
-      g->editCompareOrig = false;
-      syncControlStates();
-      InvalidateRect(g->hwnd, nullptr, FALSE);
-      break;
-    case kCtrlEditToolErase:
+    case kCtrlEditModeErase:
+      if (g->editTool == AppState::EditTool::Crop) applyCropMode();
       g->editTool = AppState::EditTool::EraseBrush;
-      g->editCompareOrig = false;
+      g->editCompareHolding = false;
       syncControlStates();
+      layoutUI();
       InvalidateRect(g->hwnd, nullptr, FALSE);
       break;
-    case kCtrlEditToolScope:
-      g->editTool = AppState::EditTool::ScopeBrush;
-      g->editCompareOrig = false;
-      syncControlStates();
-      InvalidateRect(g->hwnd, nullptr, FALSE);
+    case kCtrlEditModeCrop:
+      if (g->editTool != AppState::EditTool::Crop) enterCropMode();
       break;
-    case kCtrlEditToolProtect:
-      g->editTool = AppState::EditTool::ProtectBrush;
-      g->editCompareOrig = false;
-      syncControlStates();
-      InvalidateRect(g->hwnd, nullptr, FALSE);
+    case kCtrlEditCropApply:
+      applyCropMode();
       break;
-    case kCtrlEditToolCrop:
-      g->editTool = AppState::EditTool::Crop;
-      g->editCompareOrig = false;
-      syncControlStates();
-      InvalidateRect(g->hwnd, nullptr, FALSE);
+    case kCtrlEditCropCancel:
+      cancelCropMode();
       break;
     case kCtrlEditAutoRed:
       pushEditUndo();
       g->imageCleanup.autoRedStamp = !g->imageCleanup.autoRedStamp;
-      g->editCompareOrig = false;
+      g->editCompareHolding = false;
+      g->smartBannerKind = AppState::SmartBannerKind::None;
       rebuildEditedPreviewBitmap();
       syncControlStates();
       layoutUI();
@@ -10624,19 +10779,21 @@ void onCommand(int id) {
     case kCtrlEditAutoWm:
       pushEditUndo();
       g->imageCleanup.autoWatermark = !g->imageCleanup.autoWatermark;
-      g->editCompareOrig = false;
+      g->editCompareHolding = false;
+      g->smartBannerKind = AppState::SmartBannerKind::None;
       rebuildEditedPreviewBitmap();
       syncControlStates();
       layoutUI();
       InvalidateRect(g->hwnd, nullptr, FALSE);
       break;
     case kCtrlEditRotate:
-      pushEditUndo();
       g->imageCleanup.rotateQuarter = (g->imageCleanup.rotateQuarter + 1) % 4;
-      g->imageCleanup.colorSamples.clear();
-      g->imageCleanup.strokes.clear();
-      g->imageCleanup.hasCrop = false;
-      g->editCompareOrig = false;
+      g->imageCleanup.hasCrop = true;
+      g->imageCleanup.cropX0 = 0.04f;
+      g->imageCleanup.cropY0 = 0.04f;
+      g->imageCleanup.cropX1 = 0.96f;
+      g->imageCleanup.cropY1 = 0.96f;
+      g->editCompareHolding = false;
       g->previewCleanupCache.clear();
       rebuildEditedPreviewBitmap();
       g->previewFitMode = true;
@@ -10644,9 +10801,6 @@ void onCommand(int id) {
       syncControlStates();
       layoutUI();
       InvalidateRect(g->hwnd, nullptr, FALSE);
-      break;
-    case kCtrlEditCompare:
-      // Hold-to-compare is handled on WM_LBUTTONDOWN / WM_LBUTTONUP.
       break;
     case kCtrlEditUndo:
       undoImageEdit();
@@ -10656,10 +10810,13 @@ void onCommand(int id) {
           g->imageCleanup.hasProtectStrokes()) {
         pushEditUndo();
         g->imageCleanup = tr::ImageCleanupConfig{};
-        g->editCompareOrig = false;
         g->editCompareHolding = false;
+        g->compareSplitMode = false;
+        g->smartBannerKind = AppState::SmartBannerKind::None;
         g->previewCleanupCache.clear();
         release(g->previewEditedBmp);
+        release(g->previewOrigWorkBmp);
+        if (g->editTool == AppState::EditTool::Crop) g->editTool = AppState::EditTool::SmartBrush;
         syncControlStates();
         layoutUI();
         InvalidateRect(g->hwnd, nullptr, FALSE);
@@ -11509,6 +11666,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
       if (g->editSliderDragging) {
         applyEditSliderAtX(dp.x);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+
+      if (g->compareSplitDragging) {
+        const D2D1_RECT_F dst = previewImageDestRect();
+        const float dw = std::max(1.0f, dst.right - dst.left);
+        g->compareSplitX = std::clamp((dp.x - dst.left) / dw, 0.05f, 0.95f);
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
 
@@ -11586,50 +11752,41 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
 
-      if (g->editBarOpen && g->previewBmp) {
-        const bool sHot = ptInRect(g->layout.previewEditSlider, dp.x, dp.y);
-        if (sHot != g->editSliderHot) {
-          g->editSliderHot = sHot;
+      if (g->previewBmp) {
+        const bool cpHot = ptInRect(g->layout.previewComparePill, dp.x, dp.y);
+        if (cpHot != g->comparePillHot) {
+          g->comparePillHot = cpHot;
           dirty = true;
         }
-        const int swHot = hitEditSwatch(dp.x, dp.y);
-        if (swHot != g->editHotSwatch) {
-          g->editHotSwatch = swHot;
+        const bool saHot = ptInRect(g->layout.previewSmartApplyBtn, dp.x, dp.y);
+        const bool scHot = ptInRect(g->layout.previewSmartCloseBtn, dp.x, dp.y);
+        if (saHot != g->smartBannerApplyHot || scHot != g->smartBannerCloseHot) {
+          g->smartBannerApplyHot = saHot;
+          g->smartBannerCloseHot = scHot;
           dirty = true;
         }
-        const bool inCanvas = ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
-                              !ptInRect(g->layout.previewZoomDock, dp.x, dp.y) &&
-                              !ptInRect(g->layout.previewPageDock, dp.x, dp.y);
-        if (isEditBrushTool()) {
-          const bool inImg = inCanvas && dipToPreviewNorm(dp, nullptr, nullptr, false);
-          if (inImg || g->previewHoverInImg) {
-            g->previewHoverDip = dp;
-            g->previewHoverInImg = inImg;
+        if (g->editBarOpen) {
+          const bool sHot = ptInRect(g->layout.previewEditSlider, dp.x, dp.y);
+          if (sHot != g->editSliderHot) {
+            g->editSliderHot = sHot;
             dirty = true;
           }
-          if (g->hoverSampleValid) {
-            g->hoverSampleValid = false;
-            dirty = true;
-          }
-        } else if (g->editTool == AppState::EditTool::Eyedropper && !g->spacePanActive) {
-          float nx = 0.0f, ny = 0.0f;
-          const bool inImg = inCanvas && dipToPreviewNorm(dp, &nx, &ny, false);
-          if (inImg) {
-            ensurePreviewCleanupCache();
-            g->previewHoverDip = dp;
-            g->previewHoverInImg = true;
-            g->hoverSampleValid =
-                tr::sampleColorFromCache(g->previewCleanupCache, nx, ny, &g->hoverSample, nullptr);
-            dirty = true;
-          } else if (g->previewHoverInImg || g->hoverSampleValid) {
+          const bool inCanvas = ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
+                                !ptInRect(g->layout.previewZoomDock, dp.x, dp.y) &&
+                                !ptInRect(g->layout.previewPageDock, dp.x, dp.y) &&
+                                !ptInRect(g->layout.previewComparePill, dp.x, dp.y) &&
+                                !ptInRect(g->layout.previewSmartBanner, dp.x, dp.y);
+          if (isEditBrushTool()) {
+            const bool inImg = inCanvas && dipToPreviewNorm(dp, nullptr, nullptr, false);
+            if (inImg || g->previewHoverInImg) {
+              g->previewHoverDip = dp;
+              g->previewHoverInImg = inImg;
+              dirty = true;
+            }
+          } else if (g->previewHoverInImg) {
             g->previewHoverInImg = false;
-            g->hoverSampleValid = false;
             dirty = true;
           }
-        } else if (g->previewHoverInImg || g->hoverSampleValid) {
-          g->previewHoverInImg = false;
-          g->hoverSampleValid = false;
-          dirty = true;
         }
       }
 
@@ -11777,7 +11934,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       if (g->hotCaptionBtn != 0 || g->splitterHot || g->sidebarThumbHot || g->vThumbHot ||
           g->hThumbHot || g->hoverRow >= 0 || g->hoverCol >= 0 || g->editSliderHot ||
-          g->editHotSwatch >= 0 || g->previewHoverInImg || g->hoverSampleValid) {
+          g->comparePillHot || g->smartBannerApplyHot || g->smartBannerCloseHot ||
+          g->previewHoverInImg) {
         g->hotCaptionBtn = 0;
         g->splitterHot = false;
         g->sidebarThumbHot = false;
@@ -11786,9 +11944,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g->hoverRow = -1;
         g->hoverCol = -1;
         g->editSliderHot = false;
-        g->editHotSwatch = -1;
+        g->comparePillHot = false;
+        g->smartBannerApplyHot = false;
+        g->smartBannerCloseHot = false;
         g->previewHoverInImg = false;
-        g->hoverSampleValid = false;
         dirty = true;
       }
       if (dirty) InvalidateRect(hwnd, nullptr, FALSE);
@@ -11977,13 +12136,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
       }
       if (ctrl >= 0 && g->controls[ctrl].enabled) {
-        if (g->controls[ctrl].id == kCtrlEditCompare) {
-          g->activeCtrl = ctrl;
-          g->controls[ctrl].down = true;
-          g->editCompareHolding = true;
-          InvalidateRect(hwnd, nullptr, FALSE);
-          return 0;
-        }
         g->activeCtrl = ctrl;
         g->controls[ctrl].down = true;
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -11992,78 +12144,74 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
       if (g->editBarOpen && !g->busy && g->previewBmp) {
         if (ptInRect(g->layout.previewEditSlider, dp.x, dp.y)) {
-          if (!isEditBrushTool()) pushEditUndo();
           g->editSliderDragging = true;
           applyEditSliderAtX(dp.x);
-          return 0;
-        }
-        const int swIdx = hitEditSwatch(dp.x, dp.y);
-        if (swIdx >= 0 && swIdx < (int)g->imageCleanup.colorSamples.size()) {
-          pushEditUndo();
-          g->imageCleanup.colorSamples.erase(g->imageCleanup.colorSamples.begin() + swIdx);
-          g->editHotSwatch = -1;
-          g->editCompareOrig = false;
-          rebuildEditedPreviewBitmap();
-          syncControlStates();
-          layoutUI();
           InvalidateRect(hwnd, nullptr, FALSE);
-          ReleaseCapture();
           return 0;
         }
       }
 
       if (ptInRect(g->layout.previewCanvas, dp.x, dp.y)) {
         if (g->previewBmp) {
+          if (!g->busy && ptInRect(g->layout.previewComparePill, dp.x, dp.y)) {
+            g->compareSplitMode = !g->compareSplitMode;
+            g->editCompareHolding = false;
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (!g->busy && ptInRect(g->layout.previewSmartApplyBtn, dp.x, dp.y)) {
+            ReleaseCapture();
+            applySmartBannerToAll();
+            return 0;
+          }
+          if (!g->busy && ptInRect(g->layout.previewSmartCloseBtn, dp.x, dp.y)) {
+            g->smartBannerKind = AppState::SmartBannerKind::None;
+            g->smartBannerText.clear();
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (ptInRect(g->layout.previewSmartBanner, dp.x, dp.y)) {
+            ReleaseCapture();
+            return 0;
+          }
           if (ptInRect(g->layout.previewZoomDock, dp.x, dp.y) ||
               ptInRect(g->layout.previewPageDock, dp.x, dp.y)) {
             ReleaseCapture();
             return 0;
           }
+          // Drag vertical split-screen compare divider if near the divider line
+          if (g->compareSplitMode && !g->editCompareHolding &&
+              g->editTool != AppState::EditTool::Crop && g->imageCleanup.isActive()) {
+            const D2D1_RECT_F dst = previewImageDestRect();
+            const float splitX =
+                dst.left + std::clamp(g->compareSplitX, 0.05f, 0.95f) * (dst.right - dst.left);
+            if (std::fabs(dp.x - splitX) <= 16.0f && dp.y >= dst.top && dp.y <= dst.bottom) {
+              g->compareSplitDragging = true;
+              return 0;
+            }
+          }
           if (g->editBarOpen && !g->busy && !g->spacePanActive &&
               g->editTool != AppState::EditTool::Pan) {
             float nx = 0.0f, ny = 0.0f;
             if (dipToPreviewNorm(dp, &nx, &ny, /*clampToImage=*/false)) {
-              if (g->editTool == AppState::EditTool::Eyedropper) {
-                ensurePreviewCleanupCache();
-                tr::ColorSample sample;
-                bool nearBg = false;
-                if (tr::sampleColorFromCache(g->previewCleanupCache, nx, ny, &sample, &nearBg)) {
-                  if (nearBg) {
-                    setInfoBar(InfoSeverity::Info,
-                               L"该处接近纸张底色，请直接点击水印或印章本体取色。");
-                  } else {
-                    pushEditUndo();
-                    g->imageCleanup.colorSamples.push_back(sample);
-                    g->editCompareOrig = false;
-                    rebuildEditedPreviewBitmap();
-                    syncControlStates();
-                    layoutUI();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                  }
-                }
-                ReleaseCapture();
-                return 0;
-              }
               if (isEditBrushTool()) {
                 pushEditUndo();
                 tr::CleanupStroke st;
-                if (g->editTool == AppState::EditTool::ScopeBrush) {
-                  st.kind = tr::CleanupStrokeKind::Scope;
-                } else if (g->editTool == AppState::EditTool::ProtectBrush) {
-                  st.kind = tr::CleanupStrokeKind::Protect;
-                } else {
-                  st.kind = tr::CleanupStrokeKind::Erase;
-                }
+                st.kind = (g->editTool == AppState::EditTool::SmartBrush)
+                              ? tr::CleanupStrokeKind::SmartErase
+                              : tr::CleanupStrokeKind::Erase;
                 st.radiusNorm = g->editBrushRadiusNorm;
                 st.pts.emplace_back(nx, ny);
                 g->imageCleanup.strokes.push_back(std::move(st));
                 g->editingStroke = true;
-                g->editCompareOrig = false;
+                g->rightRestoringStroke = false;
+                g->editCompareHolding = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
               }
               if (g->editTool == AppState::EditTool::Crop) {
-                pushEditUndo();
                 AppState::CropDragMode mode = hitCropHandle(dp);
                 g->cropStartNorm = D2D1::Point2F(nx, ny);
                 if (mode != AppState::CropDragMode::None) {
@@ -12077,7 +12225,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                   g->imageCleanup.cropY0 = g->imageCleanup.cropY1 = ny;
                 }
                 g->editingCrop = true;
-                g->editCompareOrig = false;
+                g->editCompareHolding = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
               }
@@ -12139,9 +12287,49 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
     }
 
+    case WM_RBUTTONDOWN: {
+      if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
+        return 0;
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      D2D1_POINT_2F dp = clientPxToDip(pt);
+      if (g->editBarOpen && !g->busy && g->previewBmp && isEditBrushTool() &&
+          ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
+          !ptInRect(g->layout.previewZoomDock, dp.x, dp.y) &&
+          !ptInRect(g->layout.previewPageDock, dp.x, dp.y)) {
+        float nx = 0.0f, ny = 0.0f;
+        if (dipToPreviewNorm(dp, &nx, &ny, /*clampToImage=*/false)) {
+          SetCapture(hwnd);
+          pushEditUndo();
+          tr::CleanupStroke st;
+          st.kind = tr::CleanupStrokeKind::Protect;
+          st.radiusNorm = g->editBrushRadiusNorm;
+          st.pts.emplace_back(nx, ny);
+          g->imageCleanup.strokes.push_back(std::move(st));
+          g->editingStroke = true;
+          g->rightRestoringStroke = true;
+          g->editCompareHolding = false;
+          g->previewHoverDip = dp;
+          g->previewHoverInImg = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
+      return 0;
+    }
+
     case WM_RBUTTONUP: {
       if (g->closeDialogOpen || g->updateDialogOpen || g->settingsOpen || g->inputModal.open)
         return 0;
+      if (g->editingStroke && g->rightRestoringStroke) {
+        g->editingStroke = false;
+        g->rightRestoringStroke = false;
+        ReleaseCapture();
+        rebuildEditedPreviewBitmap();
+        syncControlStates();
+        layoutUI();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       D2D1_POINT_2F dp = clientPxToDip(pt);
       int r = -1, c = -1;
@@ -12334,7 +12522,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       int ctrl = g->activeCtrl;
       bool wasAuxDrag = g->splitterDragging || g->panningPreview || g->sidebarThumbDown ||
                         g->vThumbDown || g->hThumbDown || g->editingStroke || g->editingCrop ||
-                        g->editSliderDragging || g->editCompareHolding;
+                        g->editSliderDragging || g->compareSplitDragging || g->editCompareHolding;
       const bool finishedStroke = g->editingStroke;
       const bool finishedCrop = g->editingCrop;
       const bool finishedCompare = g->editCompareHolding;
@@ -12342,9 +12530,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->splitterDragging = false;
       g->panningPreview = false;
       g->editingStroke = false;
+      g->rightRestoringStroke = false;
       g->editingCrop = false;
       g->cropDragMode = AppState::CropDragMode::None;
       g->editSliderDragging = false;
+      g->compareSplitDragging = false;
       g->editCompareHolding = false;
       g->sidebarThumbDown = false;
       g->vThumbDown = false;
@@ -12356,14 +12546,35 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
       if (wasAuxDrag) {
         if (finishedStroke) {
+          // If the stroke was a SmartErase brush stroke, classify what was under it and offer
+          // a contextual 1-click "应用到全图" banner when a stamp or watermark was detected.
+          if (!g->imageCleanup.strokes.empty() &&
+              g->imageCleanup.strokes.back().kind == tr::CleanupStrokeKind::SmartErase &&
+              ensurePreviewCleanupCache()) {
+            auto& st = g->imageCleanup.strokes.back();
+            const tr::SmartStrokeType stType = tr::analyzeSmartStroke(g->previewCleanupCache, &st);
+            if (stType == tr::SmartStrokeType::RedStamp && !g->imageCleanup.autoRedStamp) {
+              g->smartBannerKind = AppState::SmartBannerKind::RedStamp;
+              g->smartBannerText = L"已消除局部红章";
+            } else if (stType == tr::SmartStrokeType::ColorSample) {
+              g->smartBannerKind = AppState::SmartBannerKind::ColorSample;
+              g->smartBannerSample = st.smartSample;
+              g->smartBannerText = L"已消除局部彩色印章";
+            } else if (stType == tr::SmartStrokeType::Watermark && !g->imageCleanup.autoWatermark) {
+              g->smartBannerKind = AppState::SmartBannerKind::Watermark;
+              g->smartBannerText = L"已消除局部浅色水印";
+            }
+          }
           rebuildEditedPreviewBitmap();
           syncControlStates();
           layoutUI();
         } else if (finishedCrop) {
           if (!g->imageCleanup.hasValidCrop()) {
-            g->imageCleanup.hasCrop = false;
+            g->imageCleanup.cropX0 = 0.04f;
+            g->imageCleanup.cropY0 = 0.04f;
+            g->imageCleanup.cropX1 = 0.96f;
+            g->imageCleanup.cropY1 = 0.96f;
           }
-          rebuildEditedPreviewBitmap();
           syncControlStates();
           layoutUI();
         }
@@ -12399,9 +12610,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->splitterDragging = false;
       g->panningPreview = false;
       g->editingStroke = false;
+      g->rightRestoringStroke = false;
       g->editingCrop = false;
       g->cropDragMode = AppState::CropDragMode::None;
       g->editSliderDragging = false;
+      g->compareSplitDragging = false;
       g->editCompareHolding = false;
       g->sidebarThumbDown = false;
       g->vThumbDown = false;
@@ -12867,17 +13080,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           }
           return 0;
         }
-        if (vk >= '1' && vk <= '6') {
-          static constexpr int kToolCmds[6] = {
-              kCtrlEditToolPan,   kCtrlEditToolEyedrop, kCtrlEditToolErase,
-              kCtrlEditToolScope, kCtrlEditToolProtect, kCtrlEditToolCrop};
+        if (g->editTool == AppState::EditTool::Crop) {
+          if (vk == VK_RETURN) {
+            applyCropMode();
+            return 0;
+          }
+          if (vk == VK_ESCAPE) {
+            cancelCropMode();
+            return 0;
+          }
+        }
+        if (vk >= '1' && vk <= '3') {
+          static constexpr int kToolCmds[3] = {kCtrlEditModeSmart, kCtrlEditModeErase,
+                                               kCtrlEditModeCrop};
           onCommand(kToolCmds[vk - '1']);
           return 0;
         }
         if ((vk == VK_OEM_4 || vk == VK_OEM_6) && isEditBrushTool()) {
           g->editBrushRadiusNorm =
-              std::clamp(g->editBrushRadiusNorm + (vk == VK_OEM_6 ? 0.005f : -0.005f),
-                         0.006f, 0.080f);
+              std::clamp(g->editBrushRadiusNorm + (vk == VK_OEM_6 ? 0.005f : -0.005f), 0.008f,
+                         0.072f);
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
@@ -13053,11 +13275,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
           return TRUE;
         }
-        if (g->editBarOpen && g->previewBmp &&
-            (g->editSliderDragging || ptInRect(g->layout.previewEditSlider, dp.x, dp.y) ||
-             hitEditSwatch(dp.x, dp.y) >= 0)) {
+        if (g->compareSplitDragging) {
+          SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+          return TRUE;
+        }
+        if (g->previewBmp &&
+            (ptInRect(g->layout.previewComparePill, dp.x, dp.y) ||
+             ptInRect(g->layout.previewSmartApplyBtn, dp.x, dp.y) ||
+             ptInRect(g->layout.previewSmartCloseBtn, dp.x, dp.y) ||
+             (g->editBarOpen &&
+              (g->editSliderDragging || ptInRect(g->layout.previewEditSlider, dp.x, dp.y))))) {
           SetCursor(LoadCursorW(nullptr, IDC_HAND));
           return TRUE;
+        }
+        if (g->compareSplitMode && !g->editCompareHolding &&
+            g->editTool != AppState::EditTool::Crop && g->imageCleanup.isActive()) {
+          const D2D1_RECT_F dst = previewImageDestRect();
+          const float splitX =
+              dst.left + std::clamp(g->compareSplitX, 0.05f, 0.95f) * (dst.right - dst.left);
+          if (std::fabs(dp.x - splitX) <= 16.0f && dp.y >= dst.top && dp.y <= dst.bottom) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return TRUE;
+          }
         }
         if (g->editBarOpen && g->previewBmp && g->editTool == AppState::EditTool::Crop &&
             ptInRect(g->layout.previewCanvas, dp.x, dp.y) &&
@@ -13129,6 +13368,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
               rebuildEditedPreviewBitmap();
             } else {
               release(g->previewEditedBmp);
+              release(g->previewOrigWorkBmp);
             }
             clampPreviewPan();
           } else {
