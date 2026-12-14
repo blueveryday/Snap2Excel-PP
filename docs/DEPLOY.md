@@ -13,7 +13,7 @@
 
 1. 打开仓库 **Settings → Pages**。
 2. 在 **Build and deployment → Source** 中选择 **GitHub Actions**。
-3. 推送到 `main` 分支后，`.github/workflows/pages.yml` 会自动执行 `sh scripts/build-pages.sh`（同步 `assets/` 截图、`resources/app.ico` 与版本元数据）并发布 `docs/`。
+3. 推送到 `main` 分支后，`.github/workflows/pages.yml` 会自动执行 `sh scripts/build-pages.sh`（同步 `assets/` 下全部 6 张最新实机截图与架构图、`resources/app.ico` 与版本元数据）并发布 `docs/`。
 
 > 即使直接选择 **Deploy from a branch (`main` / `/docs`)**，页面也会在本地图片缺失时自动回退至 `raw.githubusercontent.com`。
 
