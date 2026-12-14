@@ -146,6 +146,35 @@ bool hasHorizontalOnlyRules(const cv::Mat& bgr) {
       }
     }
   }
+  if (hLines.empty()) {
+    // Pure borderless table check: confirm zero horizontal AND zero vertical rules even
+    // under sensitive gray + adaptive thresholding so faint-bordered wired tables stay wired.
+    cv::Mat sDark, sAdp, sSrc;
+    cv::threshold(gray, sDark, 228, 255, cv::THRESH_BINARY_INV);
+    cv::adaptiveThreshold(gray, sAdp, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                          cv::THRESH_BINARY_INV, 15, 6);
+    cv::bitwise_or(sDark, sAdp, sSrc);
+
+    const int shk = std::max(40, w / 4);
+    const int svk = std::max(30, h / 5);
+    cv::Mat shMask, svMask;
+    cv::morphologyEx(sSrc, shMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(shk, 1)));
+    cv::morphologyEx(sSrc, svMask, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, svk)));
+    for (int y = 0; y < h; ++y) {
+      const uchar* p = shMask.ptr<uchar>(y);
+      int cnt = 0;
+      for (int x = 0; x < w; ++x) cnt += p[x] ? 1 : 0;
+      if (cnt >= shk) return false;
+    }
+    for (int x = 0; x < w; ++x) {
+      int cnt = 0;
+      for (int y = 0; y < h; ++y) cnt += svMask.at<uchar>(y, x) ? 1 : 0;
+      if (cnt >= svk) return false;
+    }
+    return true;
+  }
   if (hLines.size() < 2) return false;
 
   const int yTop = std::max(0, hLines.front().y - 2);
@@ -2989,6 +3018,70 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       }
     }
 
+    // Extreme-aspect wired screenshots: SLANet collapses on the full image, so try full-res
+    // image-rule recovery BEFORE Layer 2b's expensive row-strip neural loop. If the image
+    // is a wired table with clean rules, this finishes in < 1s and skips Layer 2b; if not
+    // (e.g. an extreme-tall wireless table), `improved` stays false and Layer 2b / Layer 3
+    // handle it normally.
+    if (!improved && OcrPipeline::isExtremeTall(bgr.rows, bgr.cols)) {
+      const std::vector<mineru::OcrItem> ocrItems =
+          mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
+      mineru::BlankCellRecFn blankRecFn;
+      if (!dirs.useCloudOcr && !dirs.rec.empty()) {
+        blankRecFn = [&](const std::vector<cv::Mat>& crops) {
+          if (!ocr)
+            ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels,
+                                                engineOpts.det, engineOpts.rec,
+                                                hwProfile.recWorkers,
+                                                hwProfile.detHighResLimit,
+                                                effRefine);
+          else
+            ocr->setRefine(effRefine);
+          auto res = ocr->recognizeCrops(crops, cancel);
+          if (!reuseModels) ocr.reset();
+          return res;
+        };
+      }
+      const mineru::WiredTableOutput wiredOut =
+          self_wired::runWiredTableRecovery(bgr, ocrItems, effColorRules,
+                                            effGridSens, blankRecFn);
+      checkCancel(cancel);
+      if (!wiredOut.predHtml.empty()) {
+        std::vector<mineru::Rect4> rects;
+        rects.reserve(wiredOut.cellPolygons.size());
+        for (const auto& poly : wiredOut.cellPolygons) {
+          double x0 = std::min({poly[0][0], poly[1][0], poly[2][0], poly[3][0]});
+          double y0 = std::min({poly[0][1], poly[1][1], poly[2][1], poly[3][1]});
+          double x1 = std::max({poly[0][0], poly[1][0], poly[2][0], poly[3][0]});
+          double y1 = std::max({poly[0][1], poly[1][1], poly[2][1], poly[3][1]});
+          rects.push_back({x0, y0, x1, y1});
+        }
+        TableResult recovered = mineru::buildTableResultFromHtml(
+            wiredOut.predHtml, wiredOut.logicPoints, rects, "wired_table");
+        const int selfRows = (int)result.grid.size();
+        const int recoveredRows = (int)recovered.grid.size();
+        const int recoveredCols =
+            recovered.grid.empty() ? 0 : (int)recovered.grid[0].size();
+        const bool groupedRows = recoveredRows > 0 && recoveredRows < selfRows;
+        const bool selfUnderSegmented = selfRows < (int)(ocrRows * 0.85);
+        int ocrChars = 0;
+        for (const auto& b : ocrBoxes) {
+          for (char ch : b.text) {
+            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') ++ocrChars;
+          }
+        }
+        const int baselineChars =
+            std::min(wired_detail::textCharCount(result.grid), ocrChars);
+        const bool keepsText =
+            wired_detail::textCharCount(recovered.grid) >=
+            (int)(baselineChars * 0.90);
+        if (recoveredCols >= 2 && (groupedRows || selfUnderSegmented) && keepsText) {
+          result = std::move(recovered);
+          improved = true;
+        }
+      }
+    }
+
     // Layer 2b: Tall dense tables exceed SLANet's 488-px vertical budget.
     // Standard A4 portrait PDF pages have aspect ratio ~1.41, so PDF pages use a 1.15
     // aspect threshold and 20-row trigger; ordinary images keep the 1.8 / 25 defaults.
@@ -3086,6 +3179,7 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       if (reconstructWirelessTableFromOcr(bgr, ocrBoxes, outerRows, matchedOcr, outerChars,
                                           &wirelessRebuilt, outerCols, outerNonEmptyCells,
                                           droppedFullRow, useCrushedGutter)) {
+
         // Guard against the wireless rebuild splitting a multi-line cell into one row per
         // visual text line: `ocrRows` (distinct OCR text lines) over-counts real rows when
         // cells wrap, so "severeDrop" can fire on an already-good grid. If the rebuild
@@ -3116,70 +3210,6 @@ std::vector<TableResult> Recognizer::Impl::runImage(const cv::Mat& bgrIn,
       }
     }
 
-    // Extreme-aspect screenshots: the SLANet token grid collapses on the full image, so
-    // the layers above either under-segment or fall back to one row per OCR text line.
-    // MinerU's image-rule recovery builds the grid from the table's own rules at full
-    // resolution and groups those lines into real cells. Reuse it as a fallback, and
-    // accept only when it groups rows without losing recognised text.
-    if (OcrPipeline::isExtremeTall(bgr.rows, bgr.cols)) {
-      const std::vector<mineru::OcrItem> ocrItems =
-          mineru::buildOcrItems(ocrBoxes, bgr.rows, bgr.cols);
-      // Re-recognize empty cells from their pixels, as MinerU does; tiled OCR can miss a
-      // small glyph whose box fell between bands, and the cell crop still has it.
-      mineru::BlankCellRecFn blankRecFn;
-      if (!dirs.useCloudOcr && !dirs.rec.empty()) {
-        blankRecFn = [&](const std::vector<cv::Mat>& crops) {
-          if (!ocr)
-            ocr = std::make_unique<OcrPipeline>(dirs.det, dirs.rec, reuseModels,
-                                                engineOpts.det, engineOpts.rec,
-                                                hwProfile.recWorkers,
-                                                hwProfile.detHighResLimit,
-                                                effRefine);
-          else
-            ocr->setRefine(effRefine);
-          auto res = ocr->recognizeCrops(crops, cancel);
-          if (!reuseModels) ocr.reset();
-          return res;
-        };
-      }
-      const mineru::WiredTableOutput wiredOut =
-          self_wired::runWiredTableRecovery(bgr, ocrItems, effColorRules,
-                                            effGridSens, blankRecFn);
-      checkCancel(cancel);
-      if (!wiredOut.predHtml.empty()) {
-        std::vector<mineru::Rect4> rects;
-        rects.reserve(wiredOut.cellPolygons.size());
-        for (const auto& poly : wiredOut.cellPolygons) {
-          double x0 = std::min({poly[0][0], poly[1][0], poly[2][0], poly[3][0]});
-          double y0 = std::min({poly[0][1], poly[1][1], poly[2][1], poly[3][1]});
-          double x1 = std::max({poly[0][0], poly[1][0], poly[2][0], poly[3][0]});
-          double y1 = std::max({poly[0][1], poly[1][1], poly[2][1], poly[3][1]});
-          rects.push_back({x0, y0, x1, y1});
-        }
-        TableResult recovered = mineru::buildTableResultFromHtml(
-            wiredOut.predHtml, wiredOut.logicPoints, rects, "wired_table");
-        const int selfRows = (int)result.grid.size();
-        const int recoveredRows = (int)recovered.grid.size();
-        const int recoveredCols =
-            recovered.grid.empty() ? 0 : (int)recovered.grid[0].size();
-        const bool groupedRows = recoveredRows > 0 && recoveredRows < selfRows;
-        const bool selfUnderSegmented = selfRows < (int)(ocrRows * 0.85);
-        int ocrChars = 0;
-        for (const auto& b : ocrBoxes) {
-          for (char ch : b.text) {
-            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') ++ocrChars;
-          }
-        }
-        const int baselineChars =
-            std::min(wired_detail::textCharCount(result.grid), ocrChars);
-        const bool keepsText =
-            wired_detail::textCharCount(recovered.grid) >=
-            (int)(baselineChars * 0.90);
-        if (recoveredCols >= 2 && (groupedRows || selfUnderSegmented) && keepsText) {
-          result = std::move(recovered);
-        }
-      }
-    }
   }
   // Model-guided low-confidence escalation: when the lightweight CTC recognizer itself
   // signals severe degradation (heavy blur, noise, or illegible handwriting) and a local

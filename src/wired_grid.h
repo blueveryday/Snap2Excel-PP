@@ -1430,33 +1430,88 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
 
   // A column band is a contiguous run of occupied X coordinates separated by whitespace
   // gutters (zero occupancy, or <= 5% of multiRows for rare wide outliers).
-  const int occThresh = std::max(1, multiRows / 20);
-  std::vector<std::pair<int, int>> colBands;
-  int start = -1;
-  for (int x = 0; x < W; ++x) {
-    if (xOcc[(size_t)x] >= occThresh) {
-      if (start < 0) start = x;
-    } else if (start >= 0) {
-      if (x - start >= 4) colBands.push_back({start, x - 1});
-      start = -1;
-    }
-  }
-  if (start >= 0 && W - start >= 4) colBands.push_back({start, W - 1});
-
-  // Merge bands separated by tiny gaps that belong to the same column.
-  // In column-crushed recovery mode, require a wider inter-column gutter so normal
-  // in-cell word spaces (e.g., timestamps or phrases) are never split into fake columns.
+  // When a document has enough rows (>= 8), 1-2 outlier rows (e.g. metadata headers or
+  // a stacked sub-table with different column alignment) can bridge real whitespace
+  // gutters at thresh=1; if a stronger occupancy threshold reveals more distinct columns,
+  // prefer those cleaner column boundaries.
   const int minBandGap =
       colsCrushedMode ? std::max(8, (int)std::lround(medH * 0.65))
                       : std::max(6, (int)std::lround(medH * 0.45));
-  std::vector<std::pair<int, int>> mergedBands;
-  for (const auto& b : colBands) {
-    if (!mergedBands.empty() && b.first - mergedBands.back().second < minBandGap)
-      mergedBands.back().second = b.second;
-    else
-      mergedBands.push_back(b);
+  auto buildBands = [&](int thresh, int gap) {
+    std::vector<std::pair<int, int>> raw;
+    int start = -1;
+    for (int x = 0; x < W; ++x) {
+      if (xOcc[(size_t)x] >= thresh) {
+        if (start < 0) start = x;
+      } else if (start >= 0) {
+        if (x - start >= 4) raw.push_back({start, x - 1});
+        start = -1;
+      }
+    }
+    if (start >= 0 && W - start >= 4) raw.push_back({start, W - 1});
+    std::vector<std::pair<int, int>> merged;
+    for (const auto& b : raw) {
+      if (!merged.empty() && b.first - merged.back().second < gap)
+        merged.back().second = b.second;
+      else
+        merged.push_back(b);
+    }
+    return merged;
+  };
+  const int baseThresh = std::max(1, multiRows / 20);
+  std::vector<std::pair<int, int>> mergedBands = buildBands(baseThresh, minBandGap);
+  if (multiRows >= 8) {
+    const int robustThresh = std::max(2, multiRows / 8);
+    if (robustThresh > baseThresh) {
+      // DBNet unclip pads every OCR box horizontally by ~3-5 px on each side, which can
+      // make tight adjacent columns touch in raw X-projection. Inset each box slightly
+      // (capped at 12% of box width so single-character columns stay intact) and require
+      // robustThresh rows to cleanly reveal true inter-column whitespace channels.
+      std::vector<int> insetOcc((size_t)W, 0);
+      for (const auto& row : rows) {
+        if (row.size() < 2) continue;
+        int narrowBoxes = 0;
+        for (int idx : row) {
+          if (ocrBoxes[(size_t)idx].rect.x2 - ocrBoxes[(size_t)idx].rect.x1 <= (double)W * 0.45)
+            ++narrowBoxes;
+        }
+        if (narrowBoxes < 2) continue;
+        for (int idx : row) {
+          const double bx1 = ocrBoxes[(size_t)idx].rect.x1;
+          const double bx2 = ocrBoxes[(size_t)idx].rect.x2;
+          const double bw = bx2 - bx1;
+          if (bw > (double)W * 0.45) continue;
+          const int inset = std::min(4, (int)std::floor(bw * 0.12));
+          const int x0 = std::clamp((int)std::floor(bx1) + inset, 0, W - 1);
+          const int x1 = std::clamp((int)std::ceil(bx2) - inset, x0, W - 1);
+          for (int x = x0; x <= x1; ++x) ++insetOcc[(size_t)x];
+        }
+      }
+      std::vector<std::pair<int, int>> raw;
+      int start = -1;
+      for (int x = 0; x < W; ++x) {
+        if (insetOcc[(size_t)x] >= robustThresh) {
+          if (start < 0) start = x;
+        } else if (start >= 0) {
+          if (x - start >= 4) raw.push_back({start, x - 1});
+          start = -1;
+        }
+      }
+      if (start >= 0 && W - start >= 4) raw.push_back({start, W - 1});
+      std::vector<std::pair<int, int>> robustBands;
+      for (const auto& b : raw) {
+        if (!robustBands.empty() && b.first - robustBands.back().second < 2)
+          robustBands.back().second = b.second;
+        else
+          robustBands.push_back(b);
+      }
+      if (robustBands.size() > mergedBands.size() && robustBands.size() <= 30) {
+        mergedBands = std::move(robustBands);
+      }
+    }
   }
   const int C = (int)mergedBands.size();
+  if (C < 2 || C > 30) return false;
   if (C < 2 || C > 30) return false;
 
   // Convert column bands into C+1 split coordinates at gutter midpoints.
@@ -1473,13 +1528,13 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
       ((int)valid.size() >= outerMatchedOcrCount + 4);
   const bool recoversText = ((int)valid.size() >= (int)(outerMatchedOcrCount * 1.20) + 2);
   const bool recoversCrushedCols =
-      colsCrushedMode && outerCols > 0 && C > outerCols && R <= outerRows + 2;
+      colsCrushedMode && outerCols > 0 && R <= outerRows + 2 &&
+      (C > outerCols || (outerNonEmptyCells > 0 && C >= std::max(2, outerCols - 1)));
   if (!recoversRows && !recoversSingleDroppedRow && !recoversText && !recoversCrushedCols)
     return false;
   // Never collapse a multi-column neural grid into fewer columns unless the neural grid
-  // severely dropped text: multi-line wrapped cells bridge column gutters and make 1-D
-  // X-projection merge real columns while shattering wrapped rows.
-  if (outerCols >= 3 && C < outerCols && !recoversText) return false;
+  // severely dropped text or crushed many cells together.
+  if (outerCols >= 3 && C < outerCols && !recoversText && !recoversCrushedCols) return false;
 
   TableResult res;
   res.tableCls = "wireless_table";
@@ -1610,8 +1665,9 @@ inline bool reconstructWirelessTableFromOcr(const cv::Mat& bgr,
   if (!postRecoversRows && !recoversText) {
     const bool okSingleDrop = recoversSingleDroppedRow && (newChars >= outerChars + 4) &&
                               (outerNonEmptyCells <= 0 || newNonEmpty >= outerNonEmptyCells + 3);
+    const int minUncrushGain = (C > outerCols) ? 4 : std::max(8, outerNonEmptyCells / 8);
     const bool okCrushedCols = recoversCrushedCols &&
-                               (outerNonEmptyCells <= 0 || newNonEmpty >= outerNonEmptyCells + 4);
+                               (outerNonEmptyCells <= 0 || newNonEmpty >= outerNonEmptyCells + minUncrushGain);
     if (!okSingleDrop && !okCrushedCols) return false;
   }
 

@@ -412,7 +412,7 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgr, bool
     for (int y = yFirst; y <= yLast; ++y) rowKeep[(size_t)y] = rowProj[(size_t)y] >= rowThresh;
     for (int x = xFirst; x <= xLast; ++x) colKeep[(size_t)x] = colProj[(size_t)x] >= colThresh;
 
-    const std::vector<int> xs = wired_detail::clusterProjectionPeaks(colProj, colKeep, 8);
+    std::vector<int> xs = wired_detail::clusterProjectionPeaks(colProj, colKeep, 8);
     if (xs.size() < 3) return {};
 
     // Preserve single-column partial horizontal rules (e.g. stacked sub-rows under a
@@ -450,6 +450,34 @@ inline std::vector<mineru::Poly4x2> extractCellPolygons(const cv::Mat& bgr, bool
       const int medGap = gaps.empty() ? 0 : gaps[gaps.size() / 2];
       if (ys.back() < h - 1 && h - 1 - ys.back() <= std::max(8, medGap)) ys.push_back(h - 1);
     }
+
+    // Symmetric: preserve single-row partial vertical rules (e.g. nested sub-columns
+    // inside a wide column) so DSU keeps them where drawn and merges elsewhere.
+    std::vector<int> colProjForCluster = colProj;
+    std::vector<char> colKeepAll = colKeep;
+    std::vector<int> colBandCount((size_t)w, 0);
+    for (size_t ri = 0; ri + 1 < ys.size(); ++ri) {
+      const int y0 = ys[ri], y1 = ys[ri + 1];
+      const int bandH = y1 - y0;
+      if (bandH < 24) continue;
+      const int need = static_cast<int>(bandH * 0.9);
+      std::fill(colBandCount.begin() + xFirst, colBandCount.begin() + xLast + 1, 0);
+      for (int y = y0; y < y1; ++y) {
+        const uchar* p = vMask.ptr<uchar>(y);
+        for (int x = xFirst; x <= xLast; ++x) colBandCount[(size_t)x] += p[x] ? 1 : 0;
+      }
+      for (int x = xFirst; x <= xLast; ++x) {
+        const int best = std::max({colBandCount[(size_t)x],
+                                   x > xFirst ? colBandCount[(size_t)x - 1] : 0,
+                                   x < xLast ? colBandCount[(size_t)x + 1] : 0});
+        if (best >= need) {
+          colKeepAll[(size_t)x] = 1;
+          if (colProjForCluster[(size_t)x] < 1) colProjForCluster[(size_t)x] = 1;
+        }
+      }
+    }
+    xs = wired_detail::clusterProjectionPeaks(colProjForCluster, colKeepAll, 8);
+    if (xs.size() < 3) return {};
 
     const int R = static_cast<int>(ys.size()) - 1;
     const int C = static_cast<int>(xs.size()) - 1;
