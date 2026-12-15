@@ -1179,6 +1179,16 @@ struct AppState {
   bool autoRecognize = false;             // start recognition automatically after loading an image
   bool sidebarCollapsed = false;          // hide left config sidebar for full 2-pane view
   bool advancedExpanded = false;          // expand expert model/device/enhance controls in sidebar
+  bool windowPlacementValid = false;      // persisted main window geometry
+  int windowX = 0;
+  int windowY = 0;
+  int windowW = 1360;
+  int windowH = 820;
+  bool windowMaximized = false;
+  std::string ocrSource;                  // persisted kCtrlComboSource dir (empty = config default)
+  std::string structureModel;             // persisted kCtrlComboStruct dir
+  std::string detModel;                   // persisted kCtrlComboDet dir
+  std::string recModel;                   // persisted kCtrlComboRec dir
   tr::EnhanceOptions enhance;             // granular capture enhancements
   tr::TableAlgorithm tableAlgorithm = tr::TableAlgorithm::SelfDeveloped;  // 0=self, 1=basic, 2=standard, 3=advanced
   tr::VlmDevice vlmDevice = tr::VlmDevice::Auto;                   // 0=auto, 1=gpu, 2=cpu
@@ -2832,6 +2842,24 @@ void initControls() {
   addCombo(kCtrlComboStruct, L"表格结构识别", g_config.structure);
   addCombo(kCtrlComboDet, L"文本检测", g_config.det);
   addCombo(kCtrlComboRec, L"文本识别", g_config.rec);
+  {
+    auto restoreComboDir = [](int ctrlId, const std::string& savedDir) {
+      if (savedDir.empty()) return;
+      Ctrl* c = findCtrl(ctrlId);
+      if (!c) return;
+      const std::wstring target = utf8ToWide(savedDir);
+      for (int i = 0; i < c->itemCount; ++i) {
+        if (c->items[i].dir == target) {
+          c->sel = i;
+          return;
+        }
+      }
+    };
+    restoreComboDir(kCtrlComboSource, g->ocrSource);
+    restoreComboDir(kCtrlComboStruct, g->structureModel);
+    restoreComboDir(kCtrlComboDet, g->detModel);
+    restoreComboDir(kCtrlComboRec, g->recModel);
+  }
   {
     std::wstring token = utf8ToWide(loadCloudToken());
     if (token.empty()) token = envWide("PADDLEOCR_TOKEN");
@@ -10013,6 +10041,18 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
     out = it->get<int>();
     return true;
   };
+  auto readFloat = [&](const char* name, float& out) -> bool {
+    const auto it = cfgObj->find(name);
+    if (it == cfgObj->end() || !it->is_number()) return false;
+    out = it->get<float>();
+    return true;
+  };
+  auto readString = [&](const char* name, std::string& out) -> bool {
+    const auto it = cfgObj->find(name);
+    if (it == cfgObj->end() || !it->is_string()) return false;
+    out = it->get<std::string>();
+    return true;
+  };
   readBool("autoCopyTsv", g->autoCopyTsv);
   g->autoCopyTsvBackground = g->autoCopyTsv;
   readBool("autoCopyTsvBackground", g->autoCopyTsvBackground);
@@ -10072,7 +10112,84 @@ bool loadHotkeySettings(const std::wstring& configPath = L"") {
   if (readInt("pdfDpi", v) && v >= 72 && v <= 400) g->pdfOpts.dpi = v;
   readBool("sidebarCollapsed", g->sidebarCollapsed);
   readBool("advancedExpanded", g->advancedExpanded);
+  readBool("alwaysOnTop", g->alwaysOnTop);
+  float fv = 0.0f;
+  if (readFloat("splitRatio", fv) && std::isfinite(fv)) {
+    g->splitRatio = std::clamp(fv, 0.25f, 0.72f);
+  }
+  if (readFloat("editBrushRadiusNorm", fv) && std::isfinite(fv)) {
+    g->editBrushRadiusNorm = std::clamp(fv, 0.006f, 0.080f);
+  }
+  if (readFloat("compareSplitX", fv) && std::isfinite(fv)) {
+    g->compareSplitX = std::clamp(fv, 0.05f, 0.95f);
+  }
+  if (readInt("settingsTab", v) && v >= 0 && v < kSettingsTabCount) g->settingsTab = v;
+  if (readInt("popupSelected", v) && v >= 0 && v < kExportOptionCount) g->popupSelected = v;
+  readString("ocrSource", g->ocrSource);
+  readString("structureModel", g->structureModel);
+  readString("detModel", g->detModel);
+  readString("recModel", g->recModel);
+  int wx = 0, wy = 0, ww = 0, wh = 0;
+  if (readInt("windowX", wx) && readInt("windowY", wy) && readInt("windowW", ww) &&
+      readInt("windowH", wh) && ww >= 320 && wh >= 240) {
+    g->windowPlacementValid = true;
+    g->windowX = wx;
+    g->windowY = wy;
+    g->windowW = ww;
+    g->windowH = wh;
+  }
+  readBool("windowMaximized", g->windowMaximized);
   return loadedOk;
+}
+
+bool captureWindowPlacement() {
+  if (!g || !g->hwnd) return false;
+  const bool maximized = IsZoomed(g->hwnd) != FALSE;
+  const bool minimized = IsIconic(g->hwnd) != FALSE;
+  int nx = g->windowX;
+  int ny = g->windowY;
+  int nw = g->windowW;
+  int nh = g->windowH;
+  bool valid = g->windowPlacementValid;
+  if (!maximized && !minimized) {
+    RECT rc{};
+    if (GetWindowRect(g->hwnd, &rc) && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 240) {
+      nx = rc.left;
+      ny = rc.top;
+      nw = rc.right - rc.left;
+      nh = rc.bottom - rc.top;
+      valid = true;
+    }
+  } else if (!valid) {
+    WINDOWPLACEMENT wp{sizeof(wp)};
+    if (GetWindowPlacement(g->hwnd, &wp)) {
+      const int w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+      const int h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+      if (w >= 320 && h >= 240) {
+        HMONITOR mon = MonitorFromWindow(g->hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        int offX = 0, offY = 0;
+        if (GetMonitorInfoW(mon, &mi)) {
+          offX = mi.rcWork.left - mi.rcMonitor.left;
+          offY = mi.rcWork.top - mi.rcMonitor.top;
+        }
+        nx = wp.rcNormalPosition.left + offX;
+        ny = wp.rcNormalPosition.top + offY;
+        nw = w;
+        nh = h;
+        valid = true;
+      }
+    }
+  }
+  const bool changed = valid != g->windowPlacementValid || nx != g->windowX || ny != g->windowY ||
+                       nw != g->windowW || nh != g->windowH || maximized != g->windowMaximized;
+  g->windowPlacementValid = valid;
+  g->windowX = nx;
+  g->windowY = ny;
+  g->windowW = nw;
+  g->windowH = nh;
+  g->windowMaximized = maximized;
+  return changed;
 }
 
 void saveHotkeySettings() {
@@ -10119,7 +10236,24 @@ void saveHotkeySettings() {
       {"pdfDpi", std::clamp(g->pdfOpts.dpi, 72, 400)},
       {"sidebarCollapsed", g->sidebarCollapsed},
       {"advancedExpanded", g->advancedExpanded},
+      {"alwaysOnTop", g->alwaysOnTop},
+      {"splitRatio", std::clamp(g->splitRatio, 0.25f, 0.72f)},
+      {"editBrushRadiusNorm", std::clamp(g->editBrushRadiusNorm, 0.006f, 0.080f)},
+      {"compareSplitX", std::clamp(g->compareSplitX, 0.05f, 0.95f)},
+      {"settingsTab", std::clamp(g->settingsTab, 0, kSettingsTabCount - 1)},
+      {"popupSelected", std::clamp(g->popupSelected, 0, kExportOptionCount - 1)},
+      {"ocrSource", g->ocrSource},
+      {"structureModel", g->structureModel},
+      {"detModel", g->detModel},
+      {"recModel", g->recModel},
+      {"windowMaximized", g->windowMaximized},
   };
+  if (g->windowPlacementValid) {
+    j["settings"]["windowX"] = g->windowX;
+    j["settings"]["windowY"] = g->windowY;
+    j["settings"]["windowW"] = g->windowW;
+    j["settings"]["windowH"] = g->windowH;
+  }
   writeSettingsJsonLocked(j);
 }
 
@@ -11227,7 +11361,7 @@ void openResultPopup(bool returnToTray) {
   g->popupReturnToTray = returnToTray;
   g->popupHot = kExpHitNone;
   g->popupDown = kExpHitNone;
-  g->popupSelected = 0;
+  g->popupSelected = std::clamp(g->popupSelected, 0, kExportOptionCount - 1);
   g->openCombo = -1;
   if (g->focusEdit >= 0) {
     g->controls[g->focusEdit].focused = false;
@@ -11246,6 +11380,10 @@ void openResultPopup(bool returnToTray) {
 
 void executeExportDialogOption(int idx) {
   if (idx < 0 || idx >= kExportOptionCount) return;
+  if (g->popupSelected != idx) {
+    g->popupSelected = idx;
+    saveHotkeySettings();
+  }
   const bool returnToTray = g->popupReturnToTray;
   closeResultPopup();
   switch (idx) {
@@ -11564,6 +11702,17 @@ void onCommand(int id) {
       g->tableAlgorithm = currentTableAlgorithm();
       g->vlmDevice = currentVlmDevice();
       g->ocrDevice = currentOcrDevice();
+      {
+        auto comboDirUtf8 = [](int id) -> std::string {
+          const Ctrl* c = findCtrl(id);
+          if (!c || c->sel < 0 || c->sel >= c->itemCount) return {};
+          return wideToUtf8(c->items[c->sel].dir);
+        };
+        g->ocrSource = comboDirUtf8(kCtrlComboSource);
+        g->structureModel = comboDirUtf8(kCtrlComboStruct);
+        g->detModel = comboDirUtf8(kCtrlComboDet);
+        g->recModel = comboDirUtf8(kCtrlComboRec);
+      }
       saveHotkeySettings();
       syncControlStates();
       layoutUI();
@@ -11755,6 +11904,7 @@ void onCommand(int id) {
       g->alwaysOnTop = !g->alwaysOnTop;
       SetWindowPos(g->hwnd, g->alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      saveHotkeySettings();
       syncControlStates();
       break;
     case kCtrlInfoClose:
@@ -11812,6 +11962,9 @@ void onSelectComboItem(int comboIdx, int item) {
         }
       }
       g->advancedExpanded = true;
+      if (const Ctrl* src = findCtrl(kCtrlComboSource); src && src->sel >= 0 && src->sel < src->itemCount) {
+        g->ocrSource = wideToUtf8(src->items[src->sel].dir);
+      }
       saveHotkeySettings();
       syncControlStates();
       layoutUI();
@@ -11838,6 +11991,9 @@ void onSelectComboItem(int comboIdx, int item) {
       }
     }
     g->tableAlgorithm = dirToAlgorithm(dir);
+    if (const Ctrl* src = findCtrl(kCtrlComboSource); src && src->sel >= 0 && src->sel < src->itemCount) {
+      g->ocrSource = wideToUtf8(src->items[src->sel].dir);
+    }
     saveHotkeySettings();
     syncControlStates();
     layoutUI();
@@ -11848,6 +12004,8 @@ void onSelectComboItem(int comboIdx, int item) {
   }
   if (c.id == kCtrlComboSource) {
     const std::wstring dir = c.items[item].dir;
+    g->ocrSource = wideToUtf8(dir);
+    saveHotkeySettings();
     const bool tencent = dir.rfind(L"tencent-", 0) == 0;
     if (tencent) {
       Ctrl* idEdit = findCtrl(kCtrlTencentIdEdit);
@@ -11975,6 +12133,18 @@ void onSelectComboItem(int comboIdx, int item) {
     saveHotkeySettings();
     syncControlStates();
     InvalidateRect(g->hwnd, nullptr, FALSE);
+  }
+  if (c.id == kCtrlComboStruct) {
+    g->structureModel = wideToUtf8(c.items[item].dir);
+    saveHotkeySettings();
+  }
+  if (c.id == kCtrlComboDet) {
+    g->detModel = wideToUtf8(c.items[item].dir);
+    saveHotkeySettings();
+  }
+  if (c.id == kCtrlComboRec) {
+    g->recModel = wideToUtf8(c.items[item].dir);
+    saveHotkeySettings();
   }
   if (c.id == kCtrlComboDet && c.items[item].dir == L"PP-OCRv6_small_det") {
     setInfoBar(InfoSeverity::Warning, L"提示：PP-OCRv6_small_det 对小字号文本可能漏检，建议使用 medium_det。");
@@ -12183,8 +12353,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g->openCombo = -1;
       layoutUI();
       InvalidateRect(hwnd, nullptr, FALSE);
+      if ((wParam == SIZE_MAXIMIZED || wParam == SIZE_RESTORED) && IsWindowVisible(hwnd) &&
+          captureWindowPlacement()) {
+        saveHotkeySettings();
+      }
       return 0;
     }
+
+    case WM_EXITSIZEMOVE:
+      if (captureWindowPlacement()) saveHotkeySettings();
+      return 0;
 
     case WM_DPICHANGED: {
       updateDpi(hwnd);
@@ -13220,6 +13398,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (nextTab != g->settingsTab) {
               cancelShortcutCapture();
               g->settingsTab = nextTab;
+              saveHotkeySettings();
             }
           } else if (b == kSetHitResetAll) {
             resetCurrentSettingsTab();
@@ -13285,6 +13464,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       const bool finishedStroke = g->editingStroke;
       const bool finishedCrop = g->editingCrop;
       const bool finishedCompare = g->editCompareHolding;
+      const bool finishedPersistedDrag =
+          g->splitterDragging || g->editSliderDragging || g->compareSplitDragging;
       g->activeCtrl = -1;
       g->splitterDragging = false;
       g->panningPreview = false;
@@ -13305,6 +13486,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
 
       if (wasAuxDrag) {
+        if (finishedPersistedDrag) saveHotkeySettings();
         if (finishedStroke) {
           // If the stroke was a SmartErase brush stroke, classify what was under it and offer
           // a contextual 1-click "应用到全图" banner when a stamp or watermark was detected.
@@ -13439,6 +13621,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (shiftDown && g->editBarOpen && isEditBrushTool()) {
           g->editBrushRadiusNorm =
               std::clamp(g->editBrushRadiusNorm + (delta > 0 ? 0.004f : -0.004f), 0.006f, 0.080f);
+          saveHotkeySettings();
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
@@ -13884,6 +14067,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           g->editBrushRadiusNorm =
               std::clamp(g->editBrushRadiusNorm + (vk == VK_OEM_6 ? 0.005f : -0.005f), 0.008f,
                          0.072f);
+          saveHotkeySettings();
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
@@ -14503,6 +14687,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DESTROY:
+      if (captureWindowPlacement()) saveHotkeySettings();
       if (g->taskbarList) {
         g->taskbarList->Release();
         g->taskbarList = nullptr;
@@ -14685,12 +14870,47 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
   // WS_EX_NOREDIRECTIONBITMAP: the window is composed solely from the DirectComposition
   // visual. Without it DWM keeps a GDI redirection surface that goes stale and ghosts
   // previous frames through the transparent (Mica) areas after a resize.
+  int initX = CW_USEDEFAULT;
+  int initY = CW_USEDEFAULT;
+  int initW = 1360;
+  int initH = 820;
+  if (g->windowPlacementValid) {
+    RECT savedRc{g->windowX, g->windowY, g->windowX + g->windowW, g->windowY + g->windowH};
+    HMONITOR mon = MonitorFromRect(&savedRc, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(mon, &mi)) {
+      const int workL = static_cast<int>(mi.rcWork.left);
+      const int workT = static_cast<int>(mi.rcWork.top);
+      const int workR = static_cast<int>(mi.rcWork.right);
+      const int workB = static_cast<int>(mi.rcWork.bottom);
+      const int workW = workR - workL;
+      const int workH = workB - workT;
+      initW = std::clamp(g->windowW, 720, std::max(720, workW));
+      initH = std::clamp(g->windowH, 500, std::max(500, workH));
+      initX = std::clamp(g->windowX, workL, std::max(workL, workR - initW));
+      initY = std::clamp(g->windowY, workT, std::max(workT, workB - initH));
+    } else {
+      initX = g->windowX;
+      initY = g->windowY;
+      initW = g->windowW;
+      initH = g->windowH;
+    }
+  }
   HWND hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, kClassName,
                               L"表格识别工具 " APP_VERSION_W,
                               WS_OVERLAPPEDWINDOW,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 1360, 820, nullptr, nullptr, hInstance,
+                              initX, initY, initW, initH, nullptr, nullptr, hInstance,
                               nullptr);
-  ShowWindow(hwnd, nCmdShow);
+  if (g->alwaysOnTop) {
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    syncControlStates();
+  }
+  int initialShow = nCmdShow;
+  if (g->windowMaximized && nCmdShow != SW_SHOWMINIMIZED && nCmdShow != SW_SHOWMINNOACTIVE &&
+      nCmdShow != SW_HIDE) {
+    initialShow = SW_SHOWMAXIMIZED;
+  }
+  ShowWindow(hwnd, initialShow);
   UpdateWindow(hwnd);
   if (!configLoaded) {
     setInfoBar(InfoSeverity::Error,
